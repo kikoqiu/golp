@@ -98,7 +98,7 @@ Instead of maintaining the full tableau $A_{ij}$, we only maintain the basis inv
 
 ### 3. Product Form of the Inverse (PFI)
 Recomputing $(B_{new})^{-1}$ from scratch costs $O(m^3)$. Instead, we represent the inverse as a chain of elementary matrices (Eta vectors):
-$$ B_k^{-1} = E_k \times E_{k-1} \times \dots \times E_1 \times B_0^{-1} $$
+$B_k^{-1} = E_k \times E_{k-1} \times \dots \times E_1 \times B_0^{-1}$
 This allows updates in roughly $O(NNZ)$ time. When the chain gets too long (defined by `RefactorInterval=60`), we collapse it by performing a fresh LU factorization.
 
 ### 4. Pricing Strategy
@@ -112,7 +112,7 @@ While this solver is robust for small to medium-sized problems, it has architect
 
 1.  **Dense LU Factorization**:
     *   **Issue**: The code uses `gonum/mat` for the base LU factorization. Gonum implements **Dense** LU decomposition.
-    *   **Impact**: Even if your problem is sparse, the basis matrix $B$ is treated as dense during refactorization. This limits the solver to problems where the number of constraints ($m$) is roughly $< 2000$. Beyond that, memory usage ($O(m^2)$) and factorization time ($O(m^3)$) become prohibitive.
+    *   **Impact**: Even if your problem is sparse, the basis matrix $B$ is treated as dense during refactorization. This limits the solver to problems where the number of constraints ($m$) is roughly $< 2000$. Beyond that, memory usage $O(m^2)$ and factorization time $O(m^3)$ become prohibitive.
     *   **Solution**: A future upgrade would require implementing a **Sparse LU (e.g., Markowitz pivoting)**.
 
 2.  **Single-Threaded**:

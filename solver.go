@@ -7,7 +7,7 @@
 //  3. Robustness: Geometric Mean Scaling to reduce condition number and Harris Two-Pass Ratio Test to handle degeneracy.
 //  4. Efficiency: Partial Pricing and Steepest Edge Approximation (Devex) for faster convergence.
 //  5. Memory Management: Custom arena allocator for Eta vectors to minimize GC pressure.
-package main
+package golp
 
 import (
 	"errors"
