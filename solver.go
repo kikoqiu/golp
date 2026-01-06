@@ -119,9 +119,9 @@ func NewProblem(c []float64, aUb []float64, bUb []float64, aEq []float64, bEq []
 
 // Solution contains the result of the optimization.
 type Solution struct {
-	X        []float64 // Optimal variable values
-	ObjValue float64   // Optimal objective function value
-	Status   string    // Result status: "Optimal", "Infeasible", "Unbounded", etc.
+	X          []float64    // Optimal variable values
+	ObjValue   float64      // Optimal objective function value
+	StatusCode SolverStatus // Internal solver status code
 }
 
 // SolverStatus represents the internal state of the simplex engine.
@@ -133,6 +133,10 @@ const (
 	StatusInfeasible
 	StatusDidNotConverge
 )
+
+func (s *Solution) Status() string {
+	return s.StatusCode.String()
+}
 
 func (s SolverStatus) String() string {
 	return []string{"Optimal", "Unbounded", "Infeasible", "DidNotConverge"}[s]
@@ -159,13 +163,13 @@ func Solve(p Problem) (*Solution, error) {
 	if std.A.m == 0 {
 		for _, val := range std.c {
 			if val < -Tolerance {
-				return &Solution{Status: "Unbounded"}, nil
+				return &Solution{StatusCode: StatusUnbounded}, nil
 			}
 		}
 		// If bounded below by 0 and all costs >= 0, optimal is 0 vector.
 		xStd := make([]float64, std.A.n)
 		xOrig := reconstructSolution(xStd, mapping, len(p.C))
-		return &Solution{X: xOrig, ObjValue: offset, Status: "Optimal"}, nil
+		return &Solution{X: xOrig, ObjValue: offset, StatusCode: StatusOptimal}, nil
 	}
 
 	solver := newSimplex(std.c, std.A, std.b)
@@ -186,7 +190,7 @@ func Solve(p Problem) (*Solution, error) {
 		basis, phaseOneStatus = solver.phaseOne()
 		if phaseOneStatus != StatusOptimal {
 			// If Phase I cannot drive artificial variables to zero, the problem is infeasible.
-			return &Solution{Status: phaseOneStatus.String()}, nil
+			return &Solution{StatusCode: phaseOneStatus}, nil
 		}
 	} else {
 		// Default basis: Use the slack variables (last m columns).
@@ -199,10 +203,10 @@ func Solve(p Problem) (*Solution, error) {
 	// 4. Phase II: Core Optimization using Revised Simplex.
 	xStd, val, status, err := solver.optimize(basis)
 	if err != nil {
-		return &Solution{Status: "Error"}, err
+		return &Solution{StatusCode: StatusDidNotConverge}, err
 	}
 	if status != StatusOptimal {
-		return &Solution{Status: status.String()}, nil
+		return &Solution{StatusCode: status}, nil
 	}
 
 	// 5. Postsolve: Unscale and map variables back to original space.
@@ -214,9 +218,9 @@ func Solve(p Problem) (*Solution, error) {
 	xOrig := reconstructSolution(xStd, mapping, len(p.C))
 
 	return &Solution{
-		X:        xOrig,
-		ObjValue: val + offset,
-		Status:   "Optimal",
+		X:          xOrig,
+		ObjValue:   val + offset,
+		StatusCode: StatusOptimal,
 	}, nil
 }
 

@@ -338,12 +338,12 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 				t.Fatal("Solution is nil")
 			}
 
-			if sol.Status != tt.wantStatus {
-				t.Errorf("Status mismatch: got %s, want %s", sol.Status, tt.wantStatus)
+			if sol.Status() != tt.wantStatus {
+				t.Errorf("Status mismatch: got %s, want %s", sol.Status(), tt.wantStatus)
 			}
 
 			// If the status is Optimal, verify the objective value and constraints.
-			if sol.Status == "Optimal" {
+			if sol.Status() == "Optimal" {
 				if tt.checkObj {
 					if !floatEqual(sol.ObjValue, tt.wantObj, 1e-4) {
 						t.Errorf("ObjValue mismatch: got %f, want %f", sol.ObjValue, tt.wantObj)
@@ -657,11 +657,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 				t.Fatal("Solution is nil")
 			}
 
-			if sol.Status != tt.wantStatus {
-				t.Errorf("Status mismatch: got %s, want %s", sol.Status, tt.wantStatus)
+			if sol.Status() != tt.wantStatus {
+				t.Errorf("Status mismatch: got %s, want %s", sol.Status(), tt.wantStatus)
 			}
 
-			if sol.Status == "Optimal" {
+			if sol.Status() == "Optimal" {
 				if tt.checkObj {
 					if !floatEqual(sol.ObjValue, tt.wantObj, 1e-4) {
 						t.Errorf("ObjValue mismatch: got %f, want %f", sol.ObjValue, tt.wantObj)
@@ -1054,11 +1054,11 @@ func TestCategory3_NumericalStability(t *testing.T) {
 				t.Fatal("Solution is nil")
 			}
 
-			if sol.Status != tt.wantStatus {
-				t.Errorf("Status mismatch: got %s, want %s", sol.Status, tt.wantStatus)
+			if sol.Status() != tt.wantStatus {
+				t.Errorf("Status mismatch: got %s, want %s", sol.Status(), tt.wantStatus)
 			}
 
-			if sol.Status == "Optimal" {
+			if sol.Status() == "Optimal" {
 				// Use relative error for large values
 				diff := math.Abs(sol.ObjValue - tt.wantObj)
 				limit := tt.tol
@@ -1529,11 +1529,11 @@ func TestCategory4_StructuralStress(t *testing.T) {
 				t.Fatal("Solution is nil")
 			}
 
-			if sol.Status != tt.wantStatus {
-				t.Errorf("Status mismatch: got %s, want %s", sol.Status, tt.wantStatus)
+			if sol.Status() != tt.wantStatus {
+				t.Errorf("Status mismatch: got %s, want %s", sol.Status(), tt.wantStatus)
 			}
 
-			if sol.Status == "Optimal" {
+			if sol.Status() == "Optimal" {
 				// Use tolerance check for objective
 				// Some structural stress tests might have loose bounds on Obj, check tol
 				if tt.tol < 1e30 {
@@ -1679,16 +1679,16 @@ func TestCategory5_LargeScaleRandom(t *testing.T) {
 				// 2. Check Status
 				// Since we constructed it to be feasible (slack added), it should be Optimal or Unbounded.
 				// (It's unlikely to be Infeasible unless numerical error is extreme).
-				if sol.Status == "Infeasible" {
+				if sol.Status() == "Infeasible" {
 					t.Errorf("Constructed feasible problem returned Infeasible")
 				}
 
 				// 3. Verify Constraints (if Optimal)
-				if sol.Status == "Optimal" {
+				if sol.Status() == "Optimal" {
 					checkFeasibility(t, p, sol.X, testName)
 				} else {
 					// If Unbounded, we just log it. Unbounded is a valid result for random C.
-					t.Logf("Result: %s", sol.Status)
+					t.Logf("Result: %s", sol.Status())
 				}
 			})
 		}

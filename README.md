@@ -67,7 +67,7 @@ func main() {
 	}
 
 	// 5. Output Results
-	fmt.Printf("Status: %s\n", solution.Status)       // "Optimal"
+	fmt.Printf("Status: %s\n", solution.Status())       // "Optimal"
 	fmt.Printf("Objective Value: %.4f\n", solution.ObjValue)
 	fmt.Printf("Variables: %.4f\n", solution.X)
 }
