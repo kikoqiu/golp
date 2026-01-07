@@ -48,11 +48,6 @@ const (
 	// This improves CPU cache locality by processing columns in blocks.
 	PartialPricingBlock = 256
 
-	// MaxCandidates defines the size of the candidate pool for Multiple Pricing.
-	// Instead of scanning the entire matrix every iteration, we collect a batch
-	// of promising columns and iterate through them in subsequent steps.
-	MaxCandidates = 50
-
 	// UseSparseSolver controls the backend solver selection.
 	// If true, uses the custom SparseLU implementation.
 	// If false, uses the legacy Gonum dense solver via an adapter.
@@ -728,9 +723,6 @@ type revisedSimplex struct {
 	pricingScanHead int       // Cursor for Partial Pricing
 	colWeights      []float64 // Weights for Devex Pricing (Steepest Edge)
 
-	// Multiple Pricing Candidates Pool
-	candidates []int
-
 	// Pre-allocated Dense Vectors (reused to avoid allocation in loops)
 	vecPi, vecCb, vecD, vecX, vecTmp, vecAj *mat.VecDense
 }
@@ -765,7 +757,6 @@ func newSimplex(c []float64, A *cscMatrix, b []float64) *revisedSimplex {
 		etaValBuffer: make([]float64, 0, estNNZ),
 		isBasic:      make([]bool, A.n),
 		colWeights:   make([]float64, A.n),
-		candidates:   make([]int, 0, MaxCandidates),
 	}
 	s.computeInitialWeights()
 	return s
@@ -917,7 +908,35 @@ func (s *revisedSimplex) repairSingularBasis(basisIndex int) {
 	// 2. Determine the replacement artificial variable.
 	// Convention: Artificials start at s.n.
 	// The artificial variable for basis position 'k' corresponds to the unit vector e_k.
+	// FIX: Check if the default artificial variable (s.n + basisIndex) is already in the basis.
+	// If it is, we need to find an unused artificial variable to avoid duplicate columns.
 	newVar := s.n + basisIndex
+
+	isDuplicate := false
+	for _, bVar := range s.basis {
+		if bVar == newVar {
+			isDuplicate = true
+			break
+		}
+	}
+
+	if isDuplicate {
+		// Heuristic: Find the first artificial variable NOT in the basis.
+		for r := 0; r < s.m; r++ {
+			candidate := s.n + r
+			inBasis := false
+			for _, bVar := range s.basis {
+				if bVar == candidate {
+					inBasis = true
+					break
+				}
+			}
+			if !inBasis {
+				newVar = candidate
+				break
+			}
+		}
+	}
 
 	// 3. Update Basis
 	s.basis[basisIndex] = newVar
@@ -1108,77 +1127,45 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 		}
 
 		// Step 3: Pricing (Select Entering Variable)
-		// Uses Partial Pricing with Candidate List (Multiple Pricing) + Devex Steepest Edge Approximation
+		// Uses Partial Pricing + Devex Steepest Edge Approximation
 		piData := s.vecPi.RawVector().Data
 		enteringCol := -1
 		bestScore := -1.0
 
-		// 3a. Check existing candidates from previous scans
-		// Filter out candidates that are now basic or no longer improve the objective
-		activeCandidates := 0
-		for _, colIdx := range s.candidates {
-			if s.isBasic[colIdx] {
-				continue
+		scannedCount := 0
+		foundCandidateInBlock := false
+		currIdx := s.pricingScanHead
+
+		for scannedCount < s.n {
+			if currIdx >= s.n {
+				currIdx = 0
 			}
-			// Re-evaluate Reduced Cost: rc_j = c_j - pi^T * A_j
-			rc := s.c[colIdx] - s.A.DotCol(colIdx, piData)
-			if rc < -Tolerance {
-				weight := s.colWeights[colIdx]
-				score := (rc * rc) / weight
-				if score > bestScore {
-					bestScore = score
-					enteringCol = colIdx
-				}
-				// Keep valid candidate
-				s.candidates[activeCandidates] = colIdx
-				activeCandidates++
-			}
-		}
-		s.candidates = s.candidates[:activeCandidates]
 
-		// 3b. If no valid candidate in pool, perform partial pricing scan
-		if enteringCol == -1 {
-			s.candidates = s.candidates[:0] // Clear list
-			scannedCount := 0
-			currIdx := s.pricingScanHead
+			if !s.isBasic[currIdx] {
+				// Reduced Cost: rc_j = c_j - pi^T * A_j
+				rc := s.c[currIdx] - s.A.DotCol(currIdx, piData)
 
-			for scannedCount < s.n {
-				if currIdx >= s.n {
-					currIdx = 0
-				}
+				if rc < -Tolerance {
+					weight := s.colWeights[currIdx]
+					score := (rc * rc) / weight // Steepest Edge score
 
-				if !s.isBasic[currIdx] {
-					// Reduced Cost: rc_j = c_j - pi^T * A_j
-					rc := s.c[currIdx] - s.A.DotCol(currIdx, piData)
-
-					if rc < -Tolerance {
-						// Found a candidate
-						s.candidates = append(s.candidates, currIdx)
-
-						// Check if it's the best so far
-						weight := s.colWeights[currIdx]
-						score := (rc * rc) / weight
-						if score > bestScore {
-							bestScore = score
-							enteringCol = currIdx
-						}
-					}
-				}
-
-				currIdx++
-				scannedCount++
-
-				// Check scan limits
-				// Break early if we found a batch of candidates (Partial Pricing)
-				if scannedCount%PartialPricingBlock == 0 {
-					// Stop if we have collected enough candidates
-					if len(s.candidates) >= MaxCandidates {
-						break
+					if score > bestScore {
+						bestScore = score
+						enteringCol = currIdx
+						foundCandidateInBlock = true
 					}
 				}
 			}
-			s.pricingScanHead = currIdx
+
+			currIdx++
+			scannedCount++
+
+			// Break early if we found a candidate in this block (Partial Pricing)
+			if scannedCount%PartialPricingBlock == 0 && foundCandidateInBlock {
+				break
+			}
 		}
+		s.pricingScanHead = currIdx
 
 		if enteringCol == -1 {
 			// No negative reduced costs found -> Optimal Solution
