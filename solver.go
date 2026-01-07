@@ -5,8 +5,10 @@
 //  1. Sparse Matrix Storage: Compressed Sparse Column (CSC) format for memory efficiency.
 //  2. Product Form of the Inverse (PFI): O(NNZ) basis updates using Eta vectors.
 //  3. Robustness: Geometric Mean Scaling to reduce condition number and Harris Two-Pass Ratio Test to handle degeneracy.
-//  4. Efficiency: Partial Pricing and Steepest Edge Approximation (Devex) for faster convergence.
-//  5. Memory Management: Custom arena allocator for Eta vectors to minimize GC pressure.
+//  4. Efficiency: Multiple Pricing and Steepest Edge Approximation (Devex) for faster convergence.
+//  5. Presolving: Singleton row detection and bound tightening to reduce problem size.
+//  6. Memory Management: Custom arena allocator for Eta vectors to minimize GC pressure.
+//  7. Crash Basis: Heuristic to construct a triangular initial basis for feasible starts.
 package golp
 
 import (
@@ -46,6 +48,11 @@ const (
 	// This improves CPU cache locality by processing columns in blocks.
 	PartialPricingBlock = 256
 
+	// MaxCandidates defines the size of the candidate pool for Multiple Pricing.
+	// Instead of scanning the entire matrix every iteration, we collect a batch
+	// of promising columns and iterate through them in subsequent steps.
+	MaxCandidates = 50
+
 	// UseSparseSolver controls the backend solver selection.
 	// If true, uses the custom SparseLU implementation.
 	// If false, uses the legacy Gonum dense solver via an adapter.
@@ -73,31 +80,6 @@ type Entry struct {
 	Val      float64
 }
 
-// DenseProblem defines a Linear Programming problem using dense arrays.
-// Suitable for small-scale problems or when dense data is already available.
-//
-// Minimize:
-//
-//	c^T * x
-//
-// Subject to:
-//
-//	A_ub * x <= b_ub  (Inequality Constraints)
-//	A_eq * x == b_eq  (Equality Constraints)
-//	Lower <= x <= Upper (Variable Bounds)
-//
-// Matrices A_ub and A_eq are flattened in row-major order.
-type DenseProblem struct {
-	C      []float64 // Coefficients of the objective function (size n)
-	A_ub   []float64 // Inequality constraint matrix (flattened row-major)
-	M_ub   int       // Number of inequality constraints (rows in A_ub)
-	B_ub   []float64 // RHS for inequality constraints
-	A_eq   []float64 // Equality constraint matrix (flattened row-major)
-	M_eq   int       // Number of equality constraints (rows in A_eq)
-	B_eq   []float64 // RHS for equality constraints
-	Bounds []Bounds  // Variable bounds (size n). If nil, defaults to [0, +Inf)
-}
-
 // SparseProblem defines a Linear Programming problem using sparse matrices.
 // Suitable for large-scale problems.
 type SparseProblem struct {
@@ -109,44 +91,6 @@ type SparseProblem struct {
 	M_eq   int       // Number of equality constraints
 	B_eq   []float64 // RHS for equality constraints
 	Bounds []Bounds  // Variable bounds (size n). If nil, defaults to [0, +Inf)
-}
-
-// NewDenseProblem constructs a DenseProblem instance with sanity checks and default bounds.
-// If bounds are not provided for a variable, they default to [0, +Inf).
-func NewDenseProblem(c []float64, aUb []float64, bUb []float64, aEq []float64, bEq []float64, bounds []Bounds) DenseProblem {
-	n := len(c)
-	finalBounds := make([]Bounds, n)
-
-	// Copy provided bounds
-	for i := 0; i < len(bounds) && i < n; i++ {
-		finalBounds[i] = bounds[i]
-	}
-
-	// Set defaults for remaining variables
-	for i := len(bounds); i < n; i++ {
-		finalBounds[i] = Bounds{Lower: 0, Upper: math.Inf(1)}
-	}
-
-	// Calculate row counts automatically if valid arrays are provided
-	mUb := 0
-	if len(aUb) > 0 && n > 0 {
-		mUb = len(aUb) / n
-	}
-	mEq := 0
-	if len(aEq) > 0 && n > 0 {
-		mEq = len(aEq) / n
-	}
-
-	return DenseProblem{
-		C:      c,
-		A_ub:   aUb,
-		M_ub:   mUb,
-		B_ub:   bUb,
-		A_eq:   aEq,
-		M_eq:   mEq,
-		B_eq:   bEq,
-		Bounds: finalBounds,
-	}
 }
 
 // NewSparseProblem constructs a SparseProblem instance.
@@ -171,53 +115,6 @@ func NewSparseProblem(c []float64, aUb []Entry, mUb int, bUb []float64, aEq []En
 		M_eq:   mEq,
 		B_eq:   bEq,
 		Bounds: finalBounds,
-	}
-}
-
-// ToSparse converts a DenseProblem to a SparseProblem efficiently.
-func (p DenseProblem) ToSparse() SparseProblem {
-	n := len(p.C)
-
-	// Estimate capacity using a heuristic (e.g., 20% density)
-	estUb := len(p.A_ub) / 5
-	if estUb < p.M_ub {
-		estUb = p.M_ub
-	}
-	aUbSparse := make([]Entry, 0, estUb)
-
-	for r := 0; r < p.M_ub; r++ {
-		for c := 0; c < n; c++ {
-			val := p.A_ub[r*n+c]
-			if math.Abs(val) > 1e-15 {
-				aUbSparse = append(aUbSparse, Entry{Row: r, Col: c, Val: val})
-			}
-		}
-	}
-
-	estEq := len(p.A_eq) / 5
-	if estEq < p.M_eq {
-		estEq = p.M_eq
-	}
-	aEqSparse := make([]Entry, 0, estEq)
-
-	for r := 0; r < p.M_eq; r++ {
-		for c := 0; c < n; c++ {
-			val := p.A_eq[r*n+c]
-			if math.Abs(val) > 1e-15 {
-				aEqSparse = append(aEqSparse, Entry{Row: r, Col: c, Val: val})
-			}
-		}
-	}
-
-	return SparseProblem{
-		C:      p.C,
-		A_ub:   aUbSparse,
-		M_ub:   p.M_ub,
-		B_ub:   p.B_ub,
-		A_eq:   aEqSparse,
-		M_eq:   p.M_eq,
-		B_eq:   p.B_eq,
-		Bounds: p.Bounds,
 	}
 }
 
@@ -250,24 +147,26 @@ func (s SolverStatus) String() string {
 // MAIN SOLVER API
 // ============================================================================
 
-// Solve is the convenience entry point for dense problems.
-// It converts the dense representation to sparse and delegates execution.
-func SolveDense(p DenseProblem) (*Solution, error) {
-	return SolveSparse(p.ToSparse())
-}
-
 // SolveSparse is the main entry point for the solver.
 // It accepts a SparseProblem, converts it to standard form, and solves it.
 func SolveSparse(p SparseProblem) (*Solution, error) {
+	// 0. Presolve: Reduce problem size by removing singleton rows and tightening bounds.
+	// This updates p by removing redundant rows and fixing variables.
+	pProcessed, err := simplePresolve(p)
+	if err != nil {
+		// Detect obvious infeasibility during presolve
+		return &Solution{StatusCode: StatusInfeasible}, nil
+	}
+
 	// 1. Preprocessing: Convert to Standard Form (Minimize c'x s.t. Ax=b, x>=0)
 	// This efficiently handles sparse inputs, inequality constraints (slacks),
-	// and bounded variables (shifts/splits).
-	std, mapping, offset, err := toStandardFormSparse(p)
+	// bounded variables (shifts/splits), and fixed variables (removed columns).
+	std, mapping, offset, err := toStandardFormSparse(pProcessed)
 	if err != nil {
 		return nil, fmt.Errorf("standardization failed: %w", err)
 	}
 
-	// 2. Scaling: Apply Geometric Mean Scaling to improve numerical condition.
+	// 2. Scaling: Apply Geometric Mean Scaling.
 	_, colScales := std.equilibrate()
 
 	// Handle trivial case with no constraints.
@@ -304,11 +203,10 @@ func SolveSparse(p SparseProblem) (*Solution, error) {
 			return &Solution{StatusCode: phaseOneStatus}, nil
 		}
 	} else {
-		// Default basis: Use the slack variables (last m columns).
-		basis = make([]int, solver.m)
-		for i := 0; i < solver.m; i++ {
-			basis[i] = solver.n - solver.m + i
-		}
+		// Use heuristic "Crash" algorithm to find a near-triangular basis from structural vars.
+		// Since b >= 0 (checked above), we must ensure we only pivot on positive values
+		// to maintain primal feasibility (x = b/a >= 0).
+		basis = solver.generateCrashBasis()
 	}
 
 	// 4. Phase II: Core Optimization using Revised Simplex.
@@ -333,6 +231,115 @@ func SolveSparse(p SparseProblem) (*Solution, error) {
 		ObjValue:   val + offset,
 		StatusCode: StatusOptimal,
 	}, nil
+}
+
+// simplePresolve performs lightweight reductions on the problem.
+// It detects singleton rows (rows with 1 variable) and uses them to tighten bounds
+// or fix variables, effectively removing the row from the problem.
+func simplePresolve(p SparseProblem) (SparseProblem, error) {
+	// Create a shallow copy to modify bounds and constraints
+	newP := p
+	newP.Bounds = make([]Bounds, len(p.Bounds))
+	copy(newP.Bounds, p.Bounds)
+
+	// Copy B arrays to allow modification (neutralizing removed rows)
+	newP.B_ub = make([]float64, len(p.B_ub))
+	copy(newP.B_ub, p.B_ub)
+	newP.B_eq = make([]float64, len(p.B_eq))
+	copy(newP.B_eq, p.B_eq)
+
+	// Helper to analyze constraints
+	processConstraints := func(entries []Entry, m int, isEq bool, rhs []float64) ([]Entry, int, error) {
+		counts := make([]int, m)
+		lastCol := make([]int, m)
+		lastVal := make([]float64, m)
+
+		// 1. Count non-zeros per row
+		for _, e := range entries {
+			if e.Row < m {
+				counts[e.Row]++
+				lastCol[e.Row] = e.Col
+				lastVal[e.Row] = e.Val
+			}
+		}
+
+		rowsToRemove := make(map[int]bool)
+
+		// 2. Identify singletons
+		for r := 0; r < m; r++ {
+			if counts[r] == 1 {
+				col := lastCol[r]
+				val := lastVal[r]
+				target := rhs[r]
+				b := newP.Bounds[col]
+
+				if math.Abs(val) < 1e-15 {
+					// 0 * x = target. Infeasible if target != 0
+					if math.Abs(target) > Tolerance {
+						return nil, 0, errors.New("presolve: zero row infeasibility")
+					}
+					// 0 = 0, remove redundant row
+					rowsToRemove[r] = true
+					rhs[r] = 0 // Neutralize RHS
+					continue
+				}
+
+				limit := target / val
+
+				if isEq {
+					// Equality: a*x = b -> x = b/a
+					// Tighten both bounds to fixed value. Check for conflict.
+					if limit < b.Lower-Tolerance || limit > b.Upper+Tolerance {
+						return nil, 0, errors.New("presolve: fixed variable out of bounds")
+					}
+					newP.Bounds[col].Lower = math.Max(b.Lower, limit)
+					newP.Bounds[col].Upper = math.Min(b.Upper, limit)
+				} else {
+					// Inequality: a*x <= b
+					if val > 0 {
+						// x <= b/a. Update Upper Bound.
+						newP.Bounds[col].Upper = math.Min(b.Upper, limit)
+					} else {
+						// x >= b/a (flip sign). Update Lower Bound.
+						newP.Bounds[col].Lower = math.Max(b.Lower, limit)
+					}
+					// Check feasibility
+					if newP.Bounds[col].Lower > newP.Bounds[col].Upper+Tolerance {
+						return nil, 0, errors.New("presolve: bounds infeasibility")
+					}
+				}
+				// Singleton constraints are now fully encoded in bounds, remove the row.
+				rowsToRemove[r] = true
+				// Important: Zero out RHS so that the remaining empty row in Standard Form
+				// becomes 0=0 (feasible) or s=0 (feasible slack), preventing phantom infeasibility.
+				rhs[r] = 0
+			}
+		}
+
+		// 3. Filter rows if any were removed
+		if len(rowsToRemove) > 0 {
+			filteredEntries := make([]Entry, 0, len(entries)-len(rowsToRemove))
+			for _, e := range entries {
+				if !rowsToRemove[e.Row] {
+					filteredEntries = append(filteredEntries, e)
+				}
+			}
+			return filteredEntries, m, nil
+		}
+		return entries, m, nil
+	}
+
+	var err error
+	newP.A_ub, newP.M_ub, err = processConstraints(p.A_ub, p.M_ub, false, newP.B_ub)
+	if err != nil {
+		return p, err
+	}
+	newP.A_eq, newP.M_eq, err = processConstraints(p.A_eq, p.M_eq, true, newP.B_eq)
+	if err != nil {
+		return p, err
+	}
+
+	return newP, nil
 }
 
 // ============================================================================
@@ -471,16 +478,17 @@ func (sf *standardForm) equilibrate() ([]float64, []float64) {
 	return rowScale, colScale
 }
 
-// varMap tracks how original variables are transformed (shifted or split).
+// varMap tracks how original variables are transformed (shifted, split, or fixed).
 type varMap struct {
-	isFree bool    // True if x is free (unbounded) -> x = x' - x''
-	lower  float64 // Shift value: x = x' + lower
-	idx1   int     // Index of primary variable (or x')
-	idx2   int     // Index of secondary variable (x'') if isFree
+	isFree  bool    // True if x is free (unbounded) -> x = x' - x''
+	isFixed bool    // True if x is fixed -> column removed, constant propagated
+	lower   float64 // Shift value or Fixed value
+	idx1    int     // Index of primary variable (or x')
+	idx2    int     // Index of secondary variable (x'') if isFree
 }
 
 // toStandardFormSparse converts the SparseProblem to Standard Form.
-// It iterates directly over sparse entries, updating RHS and building triplets.
+// It efficiently builds the sparse matrix using a triplet buffer.
 func toStandardFormSparse(p SparseProblem) (*standardForm, []varMap, float64, error) {
 	nOrig := len(p.C)
 	nUpper := 0 // Count upper bound constraints
@@ -497,7 +505,10 @@ func toStandardFormSparse(p SparseProblem) (*standardForm, []varMap, float64, er
 	// Handle Variable Bounds logic
 	for i := 0; i < nOrig; i++ {
 		b := p.Bounds[i]
-		if math.IsInf(b.Lower, -1) {
+		if math.Abs(b.Upper-b.Lower) < Tolerance {
+			// Fixed Variable: Do not create a column. Treat as constant.
+			mapping[i] = varMap{isFixed: true, lower: b.Lower}
+		} else if math.IsInf(b.Lower, -1) {
 			// Free variable: split into x' - x''
 			mapping[i] = varMap{isFree: true, idx1: colCount, idx2: colCount + 1}
 			colCount += 2
@@ -514,9 +525,9 @@ func toStandardFormSparse(p SparseProblem) (*standardForm, []varMap, float64, er
 	bStd := make([]float64, totalRows)
 	offset := 0.0
 
-	// Initialize RHS
-	// We make copies because RHS will be adjusted by variable shifts.
+	// Initialize bStd with RHS from problem (will be adjusted by shifts)
 	copy(bStd[:p.M_ub], p.B_ub)
+	// Upper bound constraints are handled in the loop below
 	copy(bStd[p.M_ub+nUpper:], p.B_eq)
 
 	// Helper for sparse matrix construction
@@ -536,7 +547,9 @@ func toStandardFormSparse(p SparseProblem) (*standardForm, []varMap, float64, er
 	// 1. Build Objective Function
 	for i := 0; i < nOrig; i++ {
 		coef, m := p.C[i], mapping[i]
-		if m.isFree {
+		if m.isFixed {
+			offset += coef * m.lower
+		} else if m.isFree {
 			cStd[m.idx1], cStd[m.idx2] = coef, -coef
 		} else {
 			cStd[m.idx1] = coef
@@ -545,13 +558,16 @@ func toStandardFormSparse(p SparseProblem) (*standardForm, []varMap, float64, er
 	}
 
 	// 2. Process Inequality Constraints (A_ub * x <= b_ub)
-	// Iterate through sparse A_ub
+	// Iterate through sparse entries of A_ub
 	for _, e := range p.A_ub {
 		if e.Row >= p.M_ub || e.Col >= nOrig {
 			continue
 		}
 		m := mapping[e.Col]
-		if m.isFree {
+		if m.isFixed {
+			// Move constant term to RHS
+			bStd[e.Row] -= e.Val * m.lower
+		} else if m.isFree {
 			addEntry(e.Row, m.idx1, e.Val)
 			addEntry(e.Row, m.idx2, -e.Val)
 		} else {
@@ -570,6 +586,11 @@ func toStandardFormSparse(p SparseProblem) (*standardForm, []varMap, float64, er
 	for i := 0; i < nOrig; i++ {
 		b := p.Bounds[i]
 		if !math.IsInf(b.Upper, 1) {
+			// If fixed, we skip adding this constraint entirely as it's trivial (L=U)
+			// or handled by checking conflicts in presolve.
+			if mapping[i].isFixed {
+				continue
+			}
 			rhs, m := b.Upper, mapping[i]
 			if m.isFree {
 				addEntry(currRow, m.idx1, 1.0)
@@ -586,7 +607,7 @@ func toStandardFormSparse(p SparseProblem) (*standardForm, []varMap, float64, er
 	}
 
 	// 4. Process Equality Constraints (A_eq * x == b_eq)
-	// Iterate through sparse A_eq
+	// Iterate through sparse entries of A_eq
 	eqStartRow := p.M_ub + nUpper
 	for _, e := range p.A_eq {
 		if e.Row >= p.M_eq || e.Col >= nOrig {
@@ -594,7 +615,9 @@ func toStandardFormSparse(p SparseProblem) (*standardForm, []varMap, float64, er
 		}
 		absRow := eqStartRow + e.Row
 		m := mapping[e.Col]
-		if m.isFree {
+		if m.isFixed {
+			bStd[absRow] -= e.Val * m.lower
+		} else if m.isFree {
 			addEntry(absRow, m.idx1, e.Val)
 			addEntry(absRow, m.idx2, -e.Val)
 		} else {
@@ -640,7 +663,9 @@ func toStandardFormSparse(p SparseProblem) (*standardForm, []varMap, float64, er
 func reconstructSolution(xStd []float64, mapping []varMap, nOrig int) []float64 {
 	x := make([]float64, nOrig)
 	for i, m := range mapping {
-		if m.isFree {
+		if m.isFixed {
+			x[i] = m.lower
+		} else if m.isFree {
 			v1, v2 := 0.0, 0.0
 			if m.idx1 < len(xStd) {
 				v1 = xStd[m.idx1]
@@ -703,6 +728,9 @@ type revisedSimplex struct {
 	pricingScanHead int       // Cursor for Partial Pricing
 	colWeights      []float64 // Weights for Devex Pricing (Steepest Edge)
 
+	// Multiple Pricing Candidates Pool
+	candidates []int
+
 	// Pre-allocated Dense Vectors (reused to avoid allocation in loops)
 	vecPi, vecCb, vecD, vecX, vecTmp, vecAj *mat.VecDense
 }
@@ -737,6 +765,7 @@ func newSimplex(c []float64, A *cscMatrix, b []float64) *revisedSimplex {
 		etaValBuffer: make([]float64, 0, estNNZ),
 		isBasic:      make([]bool, A.n),
 		colWeights:   make([]float64, A.n),
+		candidates:   make([]int, 0, MaxCandidates),
 	}
 	s.computeInitialWeights()
 	return s
@@ -922,6 +951,88 @@ func (s *revisedSimplex) attemptRefactorWithRepair() error {
 	return errors.New("failed to repair singular basis after multiple attempts")
 }
 
+// generateCrashBasis constructs a heuristic initial basis.
+// It prioritizes structural columns that are sparse and have large coefficients
+// to create a near-triangular basis, filling gaps with slacks.
+// IMPORTANT: This heuristic is strictly valid for cases where b >= 0,
+// and it only selects pivots with positive coefficients to ensure primal feasibility.
+func (s *revisedSimplex) generateCrashBasis() []int {
+	basis := make([]int, s.m)
+	rowCovered := make([]bool, s.m)
+
+	// Initialize with -1
+	for i := 0; i < s.m; i++ {
+		basis[i] = -1
+	}
+
+	// 1. Analyze Structural Columns (0 to n-m)
+	// We prioritize columns with fewer non-zeros (Singletons > Doubletons > ...)
+	// This encourages a triangular basis matrix which is easier to factorize.
+	type colInfo struct {
+		id    int
+		count int
+	}
+	structuralCols := s.n - s.m // Assuming last m are slacks in Standard Form (or mapped artificials)
+	// Safety check if s.n < s.m (should not happen in proper Standard Form)
+	if structuralCols < 0 {
+		structuralCols = 0
+	}
+
+	cols := make([]colInfo, 0, structuralCols)
+	for j := 0; j < structuralCols; j++ {
+		cnt := s.A.colPtr[j+1] - s.A.colPtr[j]
+		if cnt > 0 {
+			cols = append(cols, colInfo{id: j, count: cnt})
+		}
+	}
+
+	// Stable sort by sparsity (ascending NNZ)
+	sort.Slice(cols, func(i, j int) bool {
+		return cols[i].count < cols[j].count
+	})
+
+	// 2. Greedy Selection
+	// Iterate through columns and assign them to a row if they are a good pivot.
+	for _, c := range cols {
+		bestRow := -1
+		maxVal := 0.0
+
+		// Find the row with the largest coefficient for this column.
+		for ptr := s.A.colPtr[c.id]; ptr < s.A.colPtr[c.id+1]; ptr++ {
+			r := s.A.rowIdx[ptr]
+			if !rowCovered[r] {
+				v := s.A.values[ptr] // Keep sign info
+
+				// Critical Check: Only pick POSITIVE values.
+				// Since we invoke this when b >= 0, choosing a positive Pivot A_ij
+				// ensures x_j = b_i / A_ij >= 0 (Primal Feasibility).
+				// Choosing a negative pivot would create an infeasible start.
+				if v > 1e-3 && v > maxVal {
+					maxVal = v
+					bestRow = r
+				}
+			}
+		}
+
+		if bestRow != -1 {
+			basis[bestRow] = c.id
+			rowCovered[bestRow] = true
+		}
+	}
+
+	// 3. Fill gaps with Slack/Artificial variables
+	// We assume logical variables start at (s.n - s.m) for the solver context.
+	slackStart := s.n - s.m
+	for r := 0; r < s.m; r++ {
+		if basis[r] == -1 {
+			// Use the slack/artificial variable corresponding to this row
+			basis[r] = slackStart + r
+		}
+	}
+
+	return basis
+}
+
 // optimize executes the simplex iterations (Phase II).
 func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, SolverStatus, error) {
 	s.basis = make([]int, len(initialBasis))
@@ -997,45 +1108,77 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 		}
 
 		// Step 3: Pricing (Select Entering Variable)
-		// Uses Partial Pricing + Devex Steepest Edge Approximation
+		// Uses Partial Pricing with Candidate List (Multiple Pricing) + Devex Steepest Edge Approximation
 		piData := s.vecPi.RawVector().Data
 		enteringCol := -1
 		bestScore := -1.0
 
-		scannedCount := 0
-		foundCandidateInBlock := false
-		currIdx := s.pricingScanHead
-
-		for scannedCount < s.n {
-			if currIdx >= s.n {
-				currIdx = 0
+		// 3a. Check existing candidates from previous scans
+		// Filter out candidates that are now basic or no longer improve the objective
+		activeCandidates := 0
+		for _, colIdx := range s.candidates {
+			if s.isBasic[colIdx] {
+				continue
 			}
+			// Re-evaluate Reduced Cost: rc_j = c_j - pi^T * A_j
+			rc := s.c[colIdx] - s.A.DotCol(colIdx, piData)
+			if rc < -Tolerance {
+				weight := s.colWeights[colIdx]
+				score := (rc * rc) / weight
+				if score > bestScore {
+					bestScore = score
+					enteringCol = colIdx
+				}
+				// Keep valid candidate
+				s.candidates[activeCandidates] = colIdx
+				activeCandidates++
+			}
+		}
+		s.candidates = s.candidates[:activeCandidates]
 
-			if !s.isBasic[currIdx] {
-				// Reduced Cost: rc_j = c_j - pi^T * A_j
-				rc := s.c[currIdx] - s.A.DotCol(currIdx, piData)
+		// 3b. If no valid candidate in pool, perform partial pricing scan
+		if enteringCol == -1 {
+			s.candidates = s.candidates[:0] // Clear list
+			scannedCount := 0
+			currIdx := s.pricingScanHead
 
-				if rc < -Tolerance {
-					weight := s.colWeights[currIdx]
-					score := (rc * rc) / weight // Steepest Edge score
+			for scannedCount < s.n {
+				if currIdx >= s.n {
+					currIdx = 0
+				}
 
-					if score > bestScore {
-						bestScore = score
-						enteringCol = currIdx
-						foundCandidateInBlock = true
+				if !s.isBasic[currIdx] {
+					// Reduced Cost: rc_j = c_j - pi^T * A_j
+					rc := s.c[currIdx] - s.A.DotCol(currIdx, piData)
+
+					if rc < -Tolerance {
+						// Found a candidate
+						s.candidates = append(s.candidates, currIdx)
+
+						// Check if it's the best so far
+						weight := s.colWeights[currIdx]
+						score := (rc * rc) / weight
+						if score > bestScore {
+							bestScore = score
+							enteringCol = currIdx
+						}
+					}
+				}
+
+				currIdx++
+				scannedCount++
+
+				// Check scan limits
+				// Break early if we found a batch of candidates (Partial Pricing)
+				if scannedCount%PartialPricingBlock == 0 {
+					// Stop if we have collected enough candidates
+					if len(s.candidates) >= MaxCandidates {
+						break
 					}
 				}
 			}
-
-			currIdx++
-			scannedCount++
-
-			// Break early if we found a candidate in this block (Partial Pricing)
-			if scannedCount%PartialPricingBlock == 0 && foundCandidateInBlock {
-				break
-			}
+			s.pricingScanHead = currIdx
 		}
-		s.pricingScanHead = currIdx
 
 		if enteringCol == -1 {
 			// No negative reduced costs found -> Optimal Solution
@@ -1200,9 +1343,13 @@ func (s *revisedSimplex) phaseOne() ([]int, SolverStatus) {
 	}
 
 	auxSolver := newSimplex(cAux, cscAux, bAux)
+
+	// Start with full artificial basis (Identity Matrix).
+	// This is guaranteed to be feasible (x = bAux >= 0) for Phase I.
+	// We cannot use Crash Basis here because it might generate an infeasible start.
 	initialBasis := make([]int, s.m)
 	for i := 0; i < s.m; i++ {
-		initialBasis[i] = s.n + i // Artificial variables are initial basis
+		initialBasis[i] = s.n + i
 	}
 
 	_, obj, status, _ := auxSolver.optimize(initialBasis)
