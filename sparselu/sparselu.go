@@ -14,6 +14,10 @@ type LinearSolver interface {
 	Factorize(A *CSCMatrix) error
 	Solve(x, b []float64) error
 	SolveTransposed(x, b []float64) error
+	// Update performs a basis update using the Product Form of Inverse (PFI) strategy.
+	// colIdx is the index in the basis (0..m-1) that is leaving.
+	// d is the pivot column vector B^-1 * a_entering.
+	Update(colIdx int, d []float64) error
 	Reset()
 	NNZ() int
 }
@@ -51,13 +55,29 @@ const (
 	growthFactor = 5
 )
 
-// SparseLU implements LinearSolver using Left-Looking Markowitz Threshold Pivoting.
+// etaUpdate represents a single elementary matrix update (Eta vector).
+// This corresponds to a column replacement in the basis.
+type etaUpdate struct {
+	leavingIdx int       // The basis index that was replaced
+	pivot      float64   // The pivot element for this update
+	idxs       []int     // Non-zero indices of the update vector
+	vals       []float64 // Values of the update vector
+}
+
+// SparseLU implements LinearSolver using Left-Looking Markowitz Threshold Pivoting
+// and Product Form of Inverse (PFI) for basis updates.
 type SparseLU struct {
 	// Factorization Data
 	L    *CSCMatrix
 	U    *CSCMatrix
 	P    []int // P[i] = k (Row k mapped to i)
 	Pinv []int // Pinv[k] = i
+
+	// PFI Update State
+	updates []etaUpdate
+	// workUpdate stores temporary update vector values
+	workUpdateIdx []int
+	workUpdateVal []float64
 
 	// Configuration
 	PivotTol float64
@@ -79,15 +99,22 @@ type SparseLU struct {
 // NewSparseLU creates a new solver.
 func NewSparseLU() *SparseLU {
 	return &SparseLU{
-		PivotTol: defaultPivotTol,
-		L:        &CSCMatrix{},
-		U:        &CSCMatrix{},
+		PivotTol:      defaultPivotTol,
+		L:             &CSCMatrix{},
+		U:             &CSCMatrix{},
+		updates:       make([]etaUpdate, 0, 100),
+		workUpdateIdx: make([]int, 0, 1024),
+		workUpdateVal: make([]float64, 0, 1024),
 	}
 }
 
-// NNZ returns total non-zeros in factors.
+// NNZ returns total non-zeros in factors + updates.
 func (s *SparseLU) NNZ() int {
-	return len(s.L.Values) + len(s.U.Values)
+	nz := len(s.L.Values) + len(s.U.Values)
+	for _, up := range s.updates {
+		nz += len(up.vals)
+	}
+	return nz
 }
 
 // Reset clears state but retains memory capacity.
@@ -101,6 +128,10 @@ func (s *SparseLU) Reset() {
 	s.U.RowIdx = s.U.RowIdx[:0]
 	s.U.ColPtr = s.U.ColPtr[:0]
 	s.U.M, s.U.N = 0, 0
+
+	s.updates = s.updates[:0]
+	s.workUpdateIdx = s.workUpdateIdx[:0]
+	s.workUpdateVal = s.workUpdateVal[:0]
 }
 
 // ensureWorkspace allocates buffers.
@@ -225,6 +256,38 @@ func (s *SparseLU) Factorize(A *CSCMatrix) error {
 		s.U.ColPtr = append(s.U.ColPtr, len(s.U.Values))
 		s.L.ColPtr = append(s.L.ColPtr, len(s.L.Values))
 	}
+
+	return nil
+}
+
+// Update records an elementary transformation.
+// In PFI, the basis inverse is updated by B_new^-1 = E * B_old^-1.
+// d is the vector B_old^-1 * a_entering.
+func (s *SparseLU) Update(colIdx int, d []float64) error {
+	pivot := d[colIdx]
+
+	if math.Abs(pivot) < 1e-13 {
+		return fmt.Errorf("sparselu update: singular pivot in update")
+	}
+
+	// Capture non-zeros for the sparse update structure
+	startPos := len(s.workUpdateIdx)
+	for i, v := range d {
+		if i == colIdx {
+			continue
+		}
+		if math.Abs(v) > 1e-13 {
+			s.workUpdateIdx = append(s.workUpdateIdx, i)
+			s.workUpdateVal = append(s.workUpdateVal, v)
+		}
+	}
+
+	s.updates = append(s.updates, etaUpdate{
+		leavingIdx: colIdx,
+		pivot:      pivot,
+		idxs:       s.workUpdateIdx[startPos:],
+		vals:       s.workUpdateVal[startPos:],
+	})
 
 	return nil
 }
@@ -446,6 +509,21 @@ func (s *SparseLU) Solve(x, b []float64) error {
 			x[uRows[p]] -= uVals[p] * xj
 		}
 	}
+
+	// 4. Apply Updates (PFI: E_k * ... * E_1 * x_lu)
+	// x_new = E * x_old
+	// x_p' = x_p / pivot
+	// x_i' = x_i - val_i * x_p'
+	for _, up := range s.updates {
+		pivotVal := up.pivot
+		leavingVal := x[up.leavingIdx]
+		mult := leavingVal / pivotVal
+		x[up.leavingIdx] = mult
+		for k, idx := range up.idxs {
+			x[idx] -= up.vals[k] * mult
+		}
+	}
+
 	return nil
 }
 
@@ -457,6 +535,21 @@ func (s *SparseLU) SolveTransposed(x, b []float64) error {
 
 	copy(x, b)
 
+	// 1. Apply Updates Transposed (Reverse Order)
+	// y = E^T * x
+	// y_p = (x_p - sum(val_i * x_i)) / pivot
+	// y_i = x_i (for i != p)
+	for i := len(s.updates) - 1; i >= 0; i-- {
+		up := s.updates[i]
+		pivotVal := up.pivot
+		sum := 0.0
+		for k, idx := range up.idxs {
+			sum += up.vals[k] * x[idx]
+		}
+		x[up.leavingIdx] = (x[up.leavingIdx] - sum) / pivotVal
+	}
+
+	// 2. Forward Solve U^T (Backward on U)
 	uVals := s.U.Values
 	uRows := s.U.RowIdx
 	uCols := s.U.ColPtr

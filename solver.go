@@ -48,11 +48,6 @@ const (
 	// This improves CPU cache locality by processing columns in blocks.
 	PartialPricingBlock = 256
 
-	// UseSparseSolver controls the backend solver selection.
-	// If true, uses the custom SparseLU implementation.
-	// If false, uses the legacy Gonum dense solver via an adapter.
-	UseSparseSolver = true
-
 	// DynamicRefactorThreshold defines the growth factor of non-zeros in L/U
 	// that triggers an early refactorization.
 	DynamicRefactorThreshold = 5.0
@@ -207,6 +202,7 @@ func SolveSparse(p SparseProblem) (*Solution, error) {
 	// 4. Phase II: Core Optimization using Revised Simplex.
 	xStd, val, status, err := solver.optimize(basis)
 	if err != nil {
+		fmt.Println(err)
 		return &Solution{StatusCode: StatusDidNotConverge}, err
 	}
 	if status != StatusOptimal {
@@ -684,16 +680,6 @@ func reconstructSolution(xStd []float64, mapping []varMap, nOrig int) []float64 
 // REVISED SIMPLEX ENGINE (OPTIMIZED)
 // ============================================================================
 
-// etaVector represents an elementary matrix update (E).
-// B_new^-1 = E * B_old^-1
-// Using slice views into the main solver arena reduces GC activity.
-type etaVector struct {
-	leavingIdx int       // Pivot row index
-	pivot      float64   // Pivot element value
-	idxs       []int     // Indices of non-zeros in the update vector
-	vals       []float64 // Values of non-zeros
-}
-
 type revisedSimplex struct {
 	c     []float64
 	A     *cscMatrix
@@ -702,7 +688,7 @@ type revisedSimplex struct {
 	basis []int // Indices of columns currently in the basis
 
 	// Linear Algebra State
-	// REPLACEMENT: Use generic LinearSolver interface to support SparseLU
+	// Uses Generic LinearSolver interface to support SparseLU with PFI Update.
 	solver sparselu.LinearSolver
 
 	// Buffer for the Basis matrix in sparse format.
@@ -711,12 +697,6 @@ type revisedSimplex struct {
 
 	// Initial Non-Zeros in factorization (for dynamic refactoring heuristics)
 	baseNNZ int
-
-	etaChain []etaVector // Chain of sparse updates (Product Form of Inverse)
-
-	// Memory Arena for Eta Vectors
-	etaIdxBuffer []int
-	etaValBuffer []float64
 
 	// Optimization State
 	isBasic         []bool    // Lookup table: isBasic[col] == true
@@ -728,35 +708,22 @@ type revisedSimplex struct {
 }
 
 func newSimplex(c []float64, A *cscMatrix, b []float64) *revisedSimplex {
-	estNNZ := int(float64(A.m) * 0.1 * float64(RefactorInterval))
-	if estNNZ < 1024 {
-		estNNZ = 1024
-	}
-
 	// Initialize the appropriate solver backend based on configuration
-	var solver sparselu.LinearSolver
-	if UseSparseSolver {
-		solver = sparselu.NewSparseLU()
-	} else {
-		solver = newGonumAdapter(A.m)
-	}
+	solver := sparselu.NewSparseLU()
 
 	s := &revisedSimplex{
 		c: c, A: A, b: b, m: A.m, n: A.n,
 		solver: solver,
 		// Pre-allocate basis matrix structure (using sparselu.CSCMatrix)
-		basisMat:     sparselu.NewCSCMatrix(A.m, A.m, make([]int, 0), make([]int, 0), make([]float64, 0)),
-		vecPi:        mat.NewVecDense(A.m, nil),
-		vecCb:        mat.NewVecDense(A.m, nil),
-		vecD:         mat.NewVecDense(A.m, nil),
-		vecX:         mat.NewVecDense(A.m, nil),
-		vecTmp:       mat.NewVecDense(A.m, nil),
-		vecAj:        mat.NewVecDense(A.m, nil),
-		etaChain:     make([]etaVector, 0, RefactorInterval),
-		etaIdxBuffer: make([]int, 0, estNNZ),
-		etaValBuffer: make([]float64, 0, estNNZ),
-		isBasic:      make([]bool, A.n),
-		colWeights:   make([]float64, A.n),
+		basisMat:   sparselu.NewCSCMatrix(A.m, A.m, make([]int, 0), make([]int, 0), make([]float64, 0)),
+		vecPi:      mat.NewVecDense(A.m, nil),
+		vecCb:      mat.NewVecDense(A.m, nil),
+		vecD:       mat.NewVecDense(A.m, nil),
+		vecX:       mat.NewVecDense(A.m, nil),
+		vecTmp:     mat.NewVecDense(A.m, nil),
+		vecAj:      mat.NewVecDense(A.m, nil),
+		isBasic:    make([]bool, A.n),
+		colWeights: make([]float64, A.n),
 	}
 	s.computeInitialWeights()
 	return s
@@ -780,7 +747,7 @@ func (s *revisedSimplex) computeInitialWeights() {
 
 // refactorize performs a full LU decomposition of the current basis.
 // It constructs the sparse basis matrix and delegates to the backend solver.
-// It resets the Eta chain, cleaning up accumulated errors.
+// It implicitly resets any accumulated updates.
 func (s *revisedSimplex) refactorize() error {
 	// 1. Reconstruct the Basis Matrix in Sparse CSC Format
 	// Reuse slices to avoid allocation overhead
@@ -823,11 +790,6 @@ func (s *revisedSimplex) refactorize() error {
 		return err
 	}
 
-	// 3. Reset internal update structures
-	s.etaChain = s.etaChain[:0]
-	s.etaIdxBuffer = s.etaIdxBuffer[:0]
-	s.etaValBuffer = s.etaValBuffer[:0]
-
 	// Record baseline sparsity statistics
 	s.baseNNZ = s.solver.NNZ()
 	if s.baseNNZ == 0 {
@@ -837,61 +799,23 @@ func (s *revisedSimplex) refactorize() error {
 	return nil
 }
 
-// solvePrimal computes x = B^-1 * v using the Eta chain and the solver backend.
-// Formula: x = E_k * ... * E_1 * (LU^-1 * v)
+// solvePrimal computes x = B^-1 * v using the solver backend.
 func (s *revisedSimplex) solvePrimal(v *mat.VecDense, target *mat.VecDense) error {
 	// Map Gonum vectors to raw slices (zero-copy)
 	in := v.RawVector().Data
 	out := target.RawVector().Data
 
-	// Copy input to output buffer as Solve is in-place or src/dst compatible
-	copy(out, in)
-
-	// 1. Solve with base Factorization (LU * x = v)
-	if err := s.solver.Solve(out, out); err != nil {
-		return err
-	}
-
-	// 2. Apply Eta updates (Sparse Forward Solve)
-	for _, eta := range s.etaChain {
-		pivotVal := eta.pivot
-		if math.Abs(pivotVal) < 1e-20 {
-			return errors.New("singular pivot in eta")
-		}
-		leavingVal := out[eta.leavingIdx]
-		mult := leavingVal / pivotVal
-		out[eta.leavingIdx] = mult
-		for k, idx := range eta.idxs {
-			out[idx] -= eta.vals[k] * mult
-		}
-	}
-	return nil
+	// Delegate to solver which handles L, U and Updates
+	return s.solver.Solve(out, in)
 }
 
-// solveDual computes pi = B^-T * c using reverse Eta chain.
-// Formula: pi = LU^-T * (E_1^T * ... * E_k^T * c)
+// solveDual computes pi = B^-T * c using the solver backend.
 func (s *revisedSimplex) solveDual(c *mat.VecDense, target *mat.VecDense) error {
-	data := s.vecTmp.RawVector().Data
-	copy(data, c.RawVector().Data)
+	in := c.RawVector().Data
+	out := target.RawVector().Data
 
-	// 1. Apply Eta updates in reverse order (Sparse Backward Solve)
-	for i := len(s.etaChain) - 1; i >= 0; i-- {
-		eta := s.etaChain[i]
-		pivotVal := eta.pivot
-		if math.Abs(pivotVal) < 1e-20 {
-			return errors.New("singular pivot in eta")
-		}
-		sum := 0.0
-		for k, idx := range eta.idxs {
-			sum += eta.vals[k] * data[idx]
-		}
-		data[eta.leavingIdx] = (data[eta.leavingIdx] - sum) / pivotVal
-	}
-
-	// 2. Solve with base Factorization Transposed (B^T * pi = tmp)
-	targetData := target.RawVector().Data
-	copy(targetData, data)
-	return s.solver.SolveTransposed(targetData, targetData)
+	// Delegate to solver which handles L, U and Updates (transposed)
+	return s.solver.SolveTransposed(out, in)
 }
 
 // repairSingularBasis handles the case where the basis matrix is singular at a specific column.
@@ -908,8 +832,6 @@ func (s *revisedSimplex) repairSingularBasis(basisIndex int) {
 	// 2. Determine the replacement artificial variable.
 	// Convention: Artificials start at s.n.
 	// The artificial variable for basis position 'k' corresponds to the unit vector e_k.
-	// FIX: Check if the default artificial variable (s.n + basisIndex) is already in the basis.
-	// If it is, we need to find an unused artificial variable to avoid duplicate columns.
 	newVar := s.n + basisIndex
 
 	isDuplicate := false
@@ -1077,7 +999,7 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 	s.pricingScanHead = 0
 
 	// Maximum iterations safety break
-	maxIter := s.m*100 + 10000
+	maxIter := s.m*1000 + 100000
 
 	for iter := 0; iter < maxIter; iter++ {
 		// --- Dynamic Refactoring Logic ---
@@ -1183,6 +1105,7 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 		for k := 0; k < s.m; k++ {
 			s.vecAj.SetVec(k, 0)
 		}
+		// Construct entering column vector A_j
 		for ptr := s.A.colPtr[enteringCol]; ptr < s.A.colPtr[enteringCol+1]; ptr++ {
 			s.vecAj.SetVec(s.A.rowIdx[ptr], s.A.values[ptr])
 		}
@@ -1257,26 +1180,16 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 			}
 		}
 
-		// Push Update to Eta Chain (PFI)
-		pivot := dData[leavingIdx]
-		startPos := len(s.etaIdxBuffer)
-
-		for i, val := range dData {
-			if i == leavingIdx {
-				continue
+		// Apply Basis Update.
+		// We pass the already computed d = B^-1 * A_entering to the solver.
+		// The solver uses this to append a new Eta vector to the basis inverse.
+		// If numerical error is too high (small pivot), we refactor immediately.
+		if err := s.solver.Update(leavingIdx, dData); err != nil {
+			if err := s.attemptRefactorWithRepair(); err != nil {
+				return nil, 0, StatusInfeasible, err
 			}
-			if math.Abs(val) > SparsityEpsilon {
-				s.etaIdxBuffer = append(s.etaIdxBuffer, i)
-				s.etaValBuffer = append(s.etaValBuffer, val)
-			}
+			s.computeInitialWeights()
 		}
-
-		s.etaChain = append(s.etaChain, etaVector{
-			leavingIdx: leavingIdx,
-			pivot:      pivot,
-			idxs:       s.etaIdxBuffer[startPos:],
-			vals:       s.etaValBuffer[startPos:],
-		})
 	}
 
 	return nil, 0, StatusDidNotConverge, nil
@@ -1402,9 +1315,6 @@ func (s *revisedSimplex) phaseOne() ([]int, SolverStatus) {
 			break
 		}
 	}
-
-	// Note: Any remaining artificial variables correspond to redundant constraints.
-	// We leave them in; the main solver handles them as e_k vectors.
 
 	return basis, StatusOptimal
 }
