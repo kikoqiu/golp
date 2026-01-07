@@ -16,6 +16,8 @@ import (
 	"sort"
 
 	"gonum.org/v1/gonum/mat"
+
+	"github.com/kikoqiu/golp/sparselu"
 )
 
 // ============================================================================
@@ -43,6 +45,15 @@ const (
 	// PartialPricingBlock defines the chunk size for column scanning.
 	// This improves CPU cache locality by processing columns in blocks.
 	PartialPricingBlock = 256
+
+	// UseSparseSolver controls the backend solver selection.
+	// If true, uses the custom SparseLU implementation.
+	// If false, uses the legacy Gonum dense solver via an adapter.
+	UseSparseSolver = true
+
+	// DynamicRefactorThreshold defines the growth factor of non-zeros in L/U
+	// that triggers an early refactorization.
+	DynamicRefactorThreshold = 5.0
 )
 
 // ============================================================================
@@ -566,9 +577,17 @@ type revisedSimplex struct {
 	basis []int // Indices of columns currently in the basis
 
 	// Linear Algebra State
-	lu       *mat.LU     // Dense LU factorization of the Basis matrix
+	// REPLACEMENT: Use generic LinearSolver interface to support SparseLU
+	solver sparselu.LinearSolver
+
+	// Buffer for the Basis matrix in sparse format.
+	// Used to construct the basis before factorization.
+	basisMat *sparselu.CSCMatrix
+
+	// Initial Non-Zeros in factorization (for dynamic refactoring heuristics)
+	baseNNZ int
+
 	etaChain []etaVector // Chain of sparse updates (Product Form of Inverse)
-	matB     *mat.Dense  // Buffer for the dense Basis matrix
 
 	// Memory Arena for Eta Vectors
 	etaIdxBuffer []int
@@ -584,15 +603,24 @@ type revisedSimplex struct {
 }
 
 func newSimplex(c []float64, A *cscMatrix, b []float64) *revisedSimplex {
-	estNNZ := int(float64(A.m) * 0.1 * RefactorInterval)
+	estNNZ := int(float64(A.m) * 0.1 * float64(RefactorInterval))
 	if estNNZ < 1024 {
 		estNNZ = 1024
 	}
 
+	// Initialize the appropriate solver backend based on configuration
+	var solver sparselu.LinearSolver
+	if UseSparseSolver {
+		solver = sparselu.NewSparseLU()
+	} else {
+		solver = newGonumAdapter(A.m)
+	}
+
 	s := &revisedSimplex{
 		c: c, A: A, b: b, m: A.m, n: A.n,
-		lu:           new(mat.LU),
-		matB:         mat.NewDense(A.m, A.m, nil),
+		solver: solver,
+		// Pre-allocate basis matrix structure (using sparselu.CSCMatrix)
+		basisMat:     sparselu.NewCSCMatrix(A.m, A.m, make([]int, 0), make([]int, 0), make([]float64, 0)),
 		vecPi:        mat.NewVecDense(A.m, nil),
 		vecCb:        mat.NewVecDense(A.m, nil),
 		vecD:         mat.NewVecDense(A.m, nil),
@@ -626,41 +654,78 @@ func (s *revisedSimplex) computeInitialWeights() {
 }
 
 // refactorize performs a full LU decomposition of the current basis.
+// It constructs the sparse basis matrix and delegates to the backend solver.
 // It resets the Eta chain, cleaning up accumulated errors.
-func (s *revisedSimplex) refactorize() {
-	s.matB.Zero()
-	for j, colIdx := range s.basis {
+func (s *revisedSimplex) refactorize() error {
+	// 1. Reconstruct the Basis Matrix in Sparse CSC Format
+	// Reuse slices to avoid allocation overhead
+	s.basisMat.Values = s.basisMat.Values[:0]
+	s.basisMat.RowIdx = s.basisMat.RowIdx[:0]
+	s.basisMat.ColPtr = s.basisMat.ColPtr[:0]
+	s.basisMat.M, s.basisMat.N = s.m, s.m
+
+	// Add initial 0 to ColPtr
+	s.basisMat.ColPtr = append(s.basisMat.ColPtr, 0)
+
+	for _, colIdx := range s.basis {
 		if colIdx < s.n {
-			// Copy column from sparse Matrix A
-			for ptr := s.A.colPtr[colIdx]; ptr < s.A.colPtr[colIdx+1]; ptr++ {
-				s.matB.Set(s.A.rowIdx[ptr], j, s.A.values[ptr])
-			}
+			// Copy column from the main constraint matrix A
+			start := s.A.colPtr[colIdx]
+			end := s.A.colPtr[colIdx+1]
+
+			s.basisMat.Values = append(s.basisMat.Values, s.A.values[start:end]...)
+			s.basisMat.RowIdx = append(s.basisMat.RowIdx, s.A.rowIdx[start:end]...)
 		} else {
-			// Artificial variable handling (from Phase I).
-			// Represents unit vector e_k.
+			// Artificial variable (Slack/Logical)
+			// Represents unit vector e_k where k = colIdx - n.
 			row := colIdx - s.n
 			if row >= 0 && row < s.m {
-				s.matB.Set(row, j, 1.0)
+				s.basisMat.Values = append(s.basisMat.Values, 1.0)
+				s.basisMat.RowIdx = append(s.basisMat.RowIdx, row)
 			}
 		}
+		// Mark end of this column
+		s.basisMat.ColPtr = append(s.basisMat.ColPtr, len(s.basisMat.Values))
 	}
-	s.lu.Reset()
-	s.lu.Factorize(s.matB)
 
-	// Clear sparse updates
+	// 2. Perform Factorization
+	if err := s.solver.Factorize(s.basisMat); err != nil {
+		// Identify if it's a singularity issue to allow specific handling
+		var singErr *sparselu.SingularityError
+		if errors.As(err, &singErr) {
+			return singErr // Return typed error for higher-level handling
+		}
+		return err
+	}
+
+	// 3. Reset internal update structures
 	s.etaChain = s.etaChain[:0]
 	s.etaIdxBuffer = s.etaIdxBuffer[:0]
 	s.etaValBuffer = s.etaValBuffer[:0]
+
+	// Record baseline sparsity statistics
+	s.baseNNZ = s.solver.NNZ()
+	if s.baseNNZ == 0 {
+		s.baseNNZ = 1
+	}
+
+	return nil
 }
 
-// solvePrimal computes x = B^-1 * v using the Eta chain and LU factorization.
+// solvePrimal computes x = B^-1 * v using the Eta chain and the solver backend.
 // Formula: x = E_k * ... * E_1 * (LU^-1 * v)
 func (s *revisedSimplex) solvePrimal(v *mat.VecDense, target *mat.VecDense) error {
-	// 1. Solve with base LU
-	if err := s.lu.SolveVecTo(target, false, v); err != nil {
+	// Map Gonum vectors to raw slices (zero-copy)
+	in := v.RawVector().Data
+	out := target.RawVector().Data
+
+	// Copy input to output buffer as Solve is in-place or src/dst compatible
+	copy(out, in)
+
+	// 1. Solve with base Factorization (LU * x = v)
+	if err := s.solver.Solve(out, out); err != nil {
 		return err
 	}
-	data := target.RawVector().Data
 
 	// 2. Apply Eta updates (Sparse Forward Solve)
 	for _, eta := range s.etaChain {
@@ -668,11 +733,11 @@ func (s *revisedSimplex) solvePrimal(v *mat.VecDense, target *mat.VecDense) erro
 		if math.Abs(pivotVal) < 1e-20 {
 			return errors.New("singular pivot in eta")
 		}
-		leavingVal := data[eta.leavingIdx]
+		leavingVal := out[eta.leavingIdx]
 		mult := leavingVal / pivotVal
-		data[eta.leavingIdx] = mult
+		out[eta.leavingIdx] = mult
 		for k, idx := range eta.idxs {
-			data[idx] -= eta.vals[k] * mult
+			out[idx] -= eta.vals[k] * mult
 		}
 	}
 	return nil
@@ -698,8 +763,58 @@ func (s *revisedSimplex) solveDual(c *mat.VecDense, target *mat.VecDense) error 
 		data[eta.leavingIdx] = (data[eta.leavingIdx] - sum) / pivotVal
 	}
 
-	// 2. Solve with base LU transposed
-	return s.lu.SolveVecTo(target, true, s.vecTmp)
+	// 2. Solve with base Factorization Transposed (B^T * pi = tmp)
+	targetData := target.RawVector().Data
+	copy(targetData, data)
+	return s.solver.SolveTransposed(targetData, targetData)
+}
+
+// repairSingularBasis handles the case where the basis matrix is singular at a specific column.
+// It replaces the problematic column with a logical (artificial) variable corresponding
+// to the row index, effectively inserting a unit vector to guarantee independence.
+func (s *revisedSimplex) repairSingularBasis(basisIndex int) {
+	oldVar := s.basis[basisIndex]
+
+	// 1. Mark the old variable as non-basic (if it's a structural variable)
+	if oldVar < s.n {
+		s.isBasic[oldVar] = false
+	}
+
+	// 2. Determine the replacement artificial variable.
+	// Convention: Artificials start at s.n.
+	// The artificial variable for basis position 'k' corresponds to the unit vector e_k.
+	newVar := s.n + basisIndex
+
+	// 3. Update Basis
+	s.basis[basisIndex] = newVar
+}
+
+// attemptRefactorWithRepair tries to refactor the basis matrix.
+// If the basis is singular (and we are using the SparseLU solver), it identifies
+// the singular column, replaces it with an artificial variable, and retries.
+func (s *revisedSimplex) attemptRefactorWithRepair() error {
+	// We allow up to 'm' repairs, though typically 1 or 2 suffice.
+	for attempt := 0; attempt <= s.m; attempt++ {
+		err := s.refactorize()
+		if err == nil {
+			return nil // Success
+		}
+
+		// Check if the error is a specific SingularityError from SparseLU.
+		var singErr *sparselu.SingularityError
+		if errors.As(err, &singErr) {
+			// REPAIR STRATEGY: Swap the singular column with an artificial variable.
+			s.repairSingularBasis(singErr.ColIndex)
+			// Retry refactorize with the new basis
+			continue
+		}
+
+		// If it's not a SingularityError (e.g. generic error from GonumAdapter),
+		// we cannot repair it automatically.
+		return err
+	}
+
+	return errors.New("failed to repair singular basis after multiple attempts")
 }
 
 // optimize executes the simplex iterations (Phase II).
@@ -717,7 +832,10 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 		}
 	}
 
-	s.refactorize()
+	// Initial Refactor with Repair Logic
+	if err := s.attemptRefactorWithRepair(); err != nil {
+		return nil, 0, StatusInfeasible, fmt.Errorf("initial basis singular: %v", err)
+	}
 	s.computeInitialWeights()
 
 	rhsVec := mat.NewVecDense(s.m, s.b)
@@ -727,16 +845,34 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 	maxIter := s.m*100 + 10000
 
 	for iter := 0; iter < maxIter; iter++ {
-		// Maintenance: Refactor basis periodically
+		// --- Dynamic Refactoring Logic ---
+		shouldRefactor := false
+
+		// 1. Fixed interval check
 		if iter > 0 && iter%RefactorInterval == 0 {
-			s.refactorize()
-			s.computeInitialWeights() // Reset Devex weights to strictly valid values
+			shouldRefactor = true
+		}
+		// 2. Heuristic check: If fill-in is too high
+		if !shouldRefactor && iter > 10 {
+			currentNNZ := s.solver.NNZ()
+			if float64(currentNNZ) > float64(s.baseNNZ)*DynamicRefactorThreshold {
+				shouldRefactor = true
+			}
+		}
+
+		if shouldRefactor {
+			if err := s.attemptRefactorWithRepair(); err != nil {
+				return nil, 0, StatusInfeasible, fmt.Errorf("refactor failed at iter %d: %v", iter, err)
+			}
+			s.computeInitialWeights() // Reset Devex weights
 		}
 
 		// Step 1: Solve for Primal Solution (x = B^-1 * b)
 		if err := s.solvePrimal(rhsVec, s.vecX); err != nil {
 			// If numerical instability occurs, try immediate refactor
-			s.refactorize()
+			if errRef := s.attemptRefactorWithRepair(); errRef != nil {
+				return nil, 0, StatusInfeasible, errRef
+			}
 			s.computeInitialWeights()
 			if err = s.solvePrimal(rhsVec, s.vecX); err != nil {
 				return nil, 0, StatusInfeasible, fmt.Errorf("singular basis: %v", err)
