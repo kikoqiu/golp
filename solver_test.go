@@ -24,8 +24,8 @@ func floatEqual(a, b, tol float64) bool {
 }
 
 // verifyConstraints checks if the solution vector X satisfies all constraints
-// defined in the Problem struct (Inequalities, Equalities, and Bounds).
-func verifyConstraints(t *testing.T, p Problem, x []float64) {
+// defined in the DenseProblem struct (Inequalities, Equalities, and Bounds).
+func verifyConstraints(t *testing.T, p DenseProblem, x []float64) {
 	n := len(p.C)
 
 	// 1. Check Inequality Constraints: A_ub * x <= b_ub
@@ -67,17 +67,17 @@ func verifyConstraints(t *testing.T, p Problem, x []float64) {
 func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 	tests := []struct {
 		name       string
-		p          Problem
+		p          DenseProblem
 		wantStatus string
 		wantObj    float64
 		checkObj   bool // Set to true to strictly verify the objective value
 	}{
 		// 1. Standard Minimization
-		// Problem: Min -x -y subject to x + y <= 10, x,y >= 0.
+		// DenseProblem: Min -x -y subject to x + y <= 10, x,y >= 0.
 		// Solution: x=0, y=10 (or vice versa), Obj = -10.
 		{
 			name: "01_Standard_Min",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1, -1},
 				A_ub: []float64{1, 1}, M_ub: 1, B_ub: []float64{10},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -86,11 +86,11 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		},
 
 		// 2. Phase I Trigger (Origin Infeasible)
-		// Problem: Min x + y subject to x + y >= 5 (represented as -x -y <= -5).
+		// DenseProblem: Min x + y subject to x + y >= 5 (represented as -x -y <= -5).
 		// Origin (0,0) is not feasible, so Phase I is required.
 		{
 			name: "02_PhaseI_Trigger",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_ub: []float64{-1, -1}, M_ub: 1, B_ub: []float64{-5},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -102,7 +102,7 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		// Constraints: x <= 2 AND x >= 3. Impossible.
 		{
 			name: "03_Infeasible_Simple",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1},
 				A_ub: []float64{1, -1}, M_ub: 2, B_ub: []float64{2, -3},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -114,7 +114,7 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		// Bounds: x in [5, 10]. Constraint: x <= 4. Impossible.
 		{
 			name: "04_Infeasible_Bounds",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1},
 				A_ub: []float64{1}, M_ub: 1, B_ub: []float64{4},
 				Bounds: []Bounds{{5, 10}},
@@ -123,10 +123,10 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		},
 
 		// 5. Unbounded: No Constraints
-		// Problem: Min -x subject to x >= 0. Can decrease infinitely.
+		// DenseProblem: Min -x subject to x >= 0. Can decrease infinitely.
 		{
 			name: "05_Unbounded_Simple",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{-1},
 				Bounds: []Bounds{{0, math.Inf(1)}},
 			},
@@ -134,11 +134,11 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		},
 
 		// 6. Unbounded: Open Polygon
-		// Problem: Min -x. Constraint x - y <= 5.
+		// DenseProblem: Min -x. Constraint x - y <= 5.
 		// If y grows, x can grow infinitely while satisfying the constraint.
 		{
 			name: "06_Unbounded_Constraint",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1, 0},
 				A_ub: []float64{1, -1}, M_ub: 1, B_ub: []float64{5},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -147,11 +147,11 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		},
 
 		// 7. Degenerate Basis
-		// Problem: Max x (Min -x). Constraints: x <= 5, 2x <= 10.
+		// DenseProblem: Max x (Min -x). Constraints: x <= 5, 2x <= 10.
 		// Both constraints intersect at x=5. One slack variable will be 0 in the basis.
 		{
 			name: "07_Degenerate",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1},
 				A_ub: []float64{1, 2}, M_ub: 2, B_ub: []float64{5, 10},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -160,12 +160,12 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		},
 
 		// 8. Multiple Optimal Solutions
-		// Problem: Min -x - y subject to x + y <= 10.
+		// DenseProblem: Min -x - y subject to x + y <= 10.
 		// The objective function is parallel to the constraint.
 		// Any point on the line segment from (0,10) to (10,0) is optimal. Obj = -10.
 		{
 			name: "08_Multiple_Optimal",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1, -1},
 				A_ub: []float64{1, 1}, M_ub: 1, B_ub: []float64{10},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -174,11 +174,11 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		},
 
 		// 9. Zero Objective / Feasibility Check
-		// Problem: Find any feasible x such that x >= 5. Min 0.
+		// DenseProblem: Find any feasible x such that x >= 5. Min 0.
 		// The solver should return a feasible point with Obj = 0.
 		{
 			name: "09_Zero_Objective",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{0},
 				A_ub: []float64{-1}, M_ub: 1, B_ub: []float64{-5},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -187,11 +187,11 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		},
 
 		// 10. Simple Equality Constraint
-		// Problem: Min x subject to x + y = 10, x,y >= 0.
+		// DenseProblem: Min x subject to x + y = 10, x,y >= 0.
 		// Optimal solution minimizes x, so x=0, y=10. Obj = 0.
 		{
 			name: "10_Simple_Equality",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 0},
 				A_eq: []float64{1, 1}, M_eq: 1, B_eq: []float64{10},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -204,7 +204,7 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		// Min -x -> Max x. Optimal x=5. Obj = -5.
 		{
 			name: "11_Redundant_Loose",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1},
 				A_ub: []float64{1, 1}, M_ub: 2, B_ub: []float64{5, 100},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -217,7 +217,7 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		// Min x. Obj = 3.
 		{
 			name: "12_Fixed_Variable",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{1},
 				Bounds: []Bounds{{3, 3}},
 			},
@@ -229,7 +229,7 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		// Optimal is at (1,1,1). Obj = -3.
 		{
 			name: "13_Box_Constraints",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{-1, -1, -1},
 				Bounds: []Bounds{{0, 1}, {0, 1}, {0, 1}},
 			},
@@ -241,7 +241,7 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		// Min -x. Optimal x=1. Obj = -1.
 		{
 			name: "14_Tiny_Coeffs",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1},
 				A_ub: []float64{1e-8}, M_ub: 1, B_ub: []float64{1e-8},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -249,11 +249,11 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 			wantStatus: "Optimal", wantObj: -1.0, checkObj: true,
 		},
 
-		// 15. Single Variable Problem
+		// 15. Single Variable DenseProblem
 		// 3x <= 12 => x <= 4. Min -x. Optimal x=4. Obj = -4.
 		{
 			name: "15_Single_Variable",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1},
 				A_ub: []float64{3}, M_ub: 1, B_ub: []float64{12},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -266,7 +266,7 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		// Optimal x=2. Obj = 2.
 		{
 			name: "16_Empty_Matrix_Constraints",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{1},
 				Bounds: []Bounds{{2, 5}},
 			},
@@ -278,7 +278,7 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		// Ensure solver handles scaled inputs correctly.
 		{
 			name: "17_Scaling_Consistency",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1},
 				A_ub: []float64{200}, M_ub: 1, B_ub: []float64{400},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -290,7 +290,7 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		// x + y = 2 AND x + y = 3.
 		{
 			name: "18_PhaseI_Infeasible",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_eq: []float64{1, 1, 1, 1}, M_eq: 2, B_eq: []float64{2, 3},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -304,19 +304,19 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 		// Obj = 2(0) - 5(10) = -50.
 		{
 			name: "19_Mixed_Sign_Obj",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{2, -5},
 				Bounds: []Bounds{{0, 10}, {0, 10}},
 			},
 			wantStatus: "Optimal", wantObj: -50.0, checkObj: true,
 		},
 
-		// 20. Dense Small Problem
+		// 20. Dense Small DenseProblem
 		// Min -x -y -z subject to x + y + z <= 10.
 		// Optimal is x+y+z = 10. Obj = -10.
 		{
 			name: "20_Dense_Small",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1, -1, -1},
 				A_ub: []float64{1, 1, 1}, M_ub: 1, B_ub: []float64{10},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -327,7 +327,7 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sol, err := Solve(tt.p)
+			sol, err := SolveDense(tt.p)
 			if err != nil {
 				// Some solvers might return an error structure for Infeasible/Unbounded cases.
 				// Log it for debugging, but proceed to check status.
@@ -369,7 +369,7 @@ func TestCategory1_BasicAndEdgeCases(t *testing.T) {
 func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 	tests := []struct {
 		name       string
-		p          Problem
+		p          DenseProblem
 		wantStatus string
 		wantObj    float64
 		checkObj   bool
@@ -379,11 +379,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		// ------------------------------------------------------------------------
 
 		// 21. Pure Equality System
-		// Problem: Min x + y. Subject to x + y = 10, x,y >= 0.
+		// DenseProblem: Min x + y. Subject to x + y = 10, x,y >= 0.
 		// Any feasible solution has x + y = 10, so Obj is always 10.
 		{
 			name: "21_Pure_Equality",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_eq: []float64{1, 1}, M_eq: 1, B_eq: []float64{10},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -392,10 +392,10 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 22. Equality Infeasible (Contradiction)
-		// Problem: x + y = 5 AND x + y = 6. Impossible.
+		// DenseProblem: x + y = 5 AND x + y = 6. Impossible.
 		{
 			name: "22_Equality_Infeasible",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_eq: []float64{1, 1, 1, 1}, M_eq: 2, B_eq: []float64{5, 6},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -404,11 +404,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 23. Mixed Constraints (Active Inequality)
-		// Problem: Min x. Constraints: y = 5, x + y >= 10.
+		// DenseProblem: Min x. Constraints: y = 5, x + y >= 10.
 		// Substitute y=5 -> x + 5 >= 10 -> x >= 5. Optimal x=5.
 		{
 			name: "23_Mixed_Active_Ineq",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 0},
 				A_ub: []float64{-1, -1}, M_ub: 1, B_ub: []float64{-10}, // x+y >= 10
 				A_eq: []float64{0, 1}, M_eq: 1, B_eq: []float64{5}, // y = 5
@@ -418,11 +418,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 24. Equality making a variable implicit constant
-		// Problem: Min x^2 (approx linear). Min x + y.
+		// DenseProblem: Min x^2 (approx linear). Min x + y.
 		// Constraints: x = 3. y >= 2. Optimal x=3, y=2. Obj=5.
 		{
 			name: "24_Implicit_Constant",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_eq: []float64{1, 0}, M_eq: 1, B_eq: []float64{3},
 				Bounds: []Bounds{{0, math.Inf(1)}, {2, math.Inf(1)}},
@@ -435,11 +435,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		// ------------------------------------------------------------------------
 
 		// 25. Single Free Variable (Feasible Negative)
-		// Problem: Min x. Subject to x >= -5. (Bounds: -Inf to +Inf).
+		// DenseProblem: Min x. Subject to x >= -5. (Bounds: -Inf to +Inf).
 		// Optimal x = -5.
 		{
 			name: "25_Free_Var_Negative_Opt",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1},
 				A_ub: []float64{-1}, M_ub: 1, B_ub: []float64{5}, // -x <= 5 => x >= -5
 				Bounds: []Bounds{{math.Inf(-1), math.Inf(1)}},
@@ -448,10 +448,10 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 26. Free Variable Unbounded
-		// Problem: Min x. x is free. No constraints.
+		// DenseProblem: Min x. x is free. No constraints.
 		{
 			name: "26_Free_Var_Unbounded",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{1},
 				Bounds: []Bounds{{math.Inf(-1), math.Inf(1)}},
 			},
@@ -459,12 +459,12 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 27. Free Variable Constrained by Equality
-		// Problem: Min x^2 approx -> Min x (if x>=0) or Max x (if x<0).
+		// DenseProblem: Min x^2 approx -> Min x (if x>=0) or Max x (if x<0).
 		// Let's do: Min x + y. x - y = 0. x free, y >= 2.
 		// y >= 2, x = y -> x >= 2. Min x+y = 2+2 = 4.
 		{
 			name: "27_Free_Var_Equality",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_eq: []float64{1, -1}, M_eq: 1, B_eq: []float64{0}, // x - y = 0
 				Bounds: []Bounds{{math.Inf(-1), math.Inf(1)}, {2, math.Inf(1)}},
@@ -473,11 +473,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 28. Multiple Free Variables
-		// Problem: Min x + y. x + y = 10. x, y free.
+		// DenseProblem: Min x + y. x + y = 10. x, y free.
 		// Objective is constant on the feasible set (10).
 		{
 			name: "28_Multi_Free_Constant",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_eq: []float64{1, 1}, M_eq: 1, B_eq: []float64{10},
 				Bounds: []Bounds{{math.Inf(-1), math.Inf(1)}, {math.Inf(-1), math.Inf(1)}},
@@ -490,11 +490,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		// ------------------------------------------------------------------------
 
 		// 29. Negative Interval
-		// Problem: Min x. x in [-10, -5].
+		// DenseProblem: Min x. x in [-10, -5].
 		// Optimal x = -10.
 		{
 			name: "29_Negative_Interval",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{1},
 				Bounds: []Bounds{{-10, -5}},
 			},
@@ -502,11 +502,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 30. Negative Interval Maximization
-		// Problem: Max x (Min -x). x in [-10, -5].
+		// DenseProblem: Max x (Min -x). x in [-10, -5].
 		// Optimal x = -5. Obj = 5.
 		{
 			name: "30_Negative_Interval_Max",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{-1},
 				Bounds: []Bounds{{-10, -5}},
 			},
@@ -514,11 +514,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 31. Shifted Positive Interval
-		// Problem: Min x. x in [100, 200].
+		// DenseProblem: Min x. x in [100, 200].
 		// Optimal x = 100.
 		{
 			name: "31_Shifted_Positive",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{1},
 				Bounds: []Bounds{{100, 200}},
 			},
@@ -526,11 +526,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 32. Fixed Variable (Feasible)
-		// Problem: Min x + y. x = 5 (bounds), x + y = 10.
+		// DenseProblem: Min x + y. x = 5 (bounds), x + y = 10.
 		// x=5 -> y=5. Obj = 10.
 		{
 			name: "32_Fixed_Var_Feasible",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_eq: []float64{1, 1}, M_eq: 1, B_eq: []float64{10},
 				Bounds: []Bounds{{5, 5}, {0, math.Inf(1)}},
@@ -539,10 +539,10 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 33. Fixed Variable (Infeasible)
-		// Problem: x = 5 (bounds), x >= 6 (constraint).
+		// DenseProblem: x = 5 (bounds), x >= 6 (constraint).
 		{
 			name: "33_Fixed_Var_Infeasible",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1},
 				A_ub: []float64{-1}, M_ub: 1, B_ub: []float64{-6}, // -x <= -6 => x >= 6
 				Bounds: []Bounds{{5, 5}},
@@ -555,13 +555,13 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		// ------------------------------------------------------------------------
 
 		// 34. Mixed Free and Fixed
-		// Problem: Min x + y. x free, y fixed at 10. x + y >= 5.
+		// DenseProblem: Min x + y. x free, y fixed at 10. x + y >= 5.
 		// x >= -5. Min x = -5 (roughly). But objective is x+y.
 		// To minimize x+y, we need to minimize x.
 		// x >= 5 - 10 = -5. x=-5. Obj = -5 + 10 = 5.
 		{
 			name: "34_Mixed_Free_Fixed",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_ub: []float64{-1, -1}, M_ub: 1, B_ub: []float64{-5}, // x+y >= 5
 				Bounds: []Bounds{{math.Inf(-1), math.Inf(1)}, {10, 10}},
@@ -570,11 +570,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 35. Constraint Bounding a Free Variable
-		// Problem: Min -x. x free. -10 <= x <= 10 (via constraints).
+		// DenseProblem: Min -x. x free. -10 <= x <= 10 (via constraints).
 		// Optimal x = 10. Obj = -10.
 		{
 			name: "35_Free_Var_Boxed",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{-1},
 				A_ub: []float64{
 					1,  // x <= 10
@@ -586,10 +586,10 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 36. Upper Bound Active
-		// Problem: Min -x. x <= 5.
+		// DenseProblem: Min -x. x <= 5.
 		{
 			name: "36_Upper_Bound_Active",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{-1},
 				Bounds: []Bounds{{0, 5}},
 			},
@@ -597,10 +597,10 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 37. Lower Bound Active (Non-zero)
-		// Problem: Min x. x >= 2.
+		// DenseProblem: Min x. x >= 2.
 		{
 			name: "37_Lower_Bound_Active",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{1},
 				Bounds: []Bounds{{2, 10}},
 			},
@@ -608,11 +608,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 38. Zero Lower Bound with Negative RHS
-		// Problem: Min x. x >= 0. x >= -5 (Redundant).
+		// DenseProblem: Min x. x >= 0. x >= -5 (Redundant).
 		// Optimal x = 0.
 		{
 			name: "38_Redundant_Negative_Constraint",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1},
 				A_ub: []float64{-1}, M_ub: 1, B_ub: []float64{5}, // -x <= 5 => x >= -5
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -621,11 +621,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 39. Large Bounds (Pseudo-Unbounded)
-		// Problem: Min -x. x in [0, 1e12].
+		// DenseProblem: Min -x. x in [0, 1e12].
 		// Mathematically bounded, but numerically large.
 		{
 			name: "39_Large_Bounds",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{-1},
 				Bounds: []Bounds{{0, 1e12}},
 			},
@@ -633,11 +633,11 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 		},
 
 		// 40. Equality with Bounds conflict
-		// Problem: x + y = 10. x in [6, 10], y in [6, 10].
+		// DenseProblem: x + y = 10. x in [6, 10], y in [6, 10].
 		// Smallest sum x+y is 12. 12 != 10. Infeasible.
 		{
 			name: "40_Equality_Bounds_Conflict",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_eq: []float64{1, 1}, M_eq: 1, B_eq: []float64{10},
 				Bounds: []Bounds{{6, 10}, {6, 10}},
@@ -648,7 +648,7 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sol, err := Solve(tt.p)
+			sol, err := SolveDense(tt.p)
 			if err != nil {
 				t.Logf("Solver message: %v", err)
 			}
@@ -686,7 +686,7 @@ func TestCategory2_ConstraintsAndVariables(t *testing.T) {
 func TestCategory3_NumericalStability(t *testing.T) {
 	tests := []struct {
 		name       string
-		p          Problem
+		p          DenseProblem
 		wantStatus string
 		wantObj    float64
 		// For numerical tests, we might need looser tolerance or specific checks
@@ -697,11 +697,11 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// ------------------------------------------------------------------------
 
 		// 41. Large Scale (Millions)
-		// Basic problem scaled up by 10^6.
+		// Basic DenseProblem scaled up by 10^6.
 		// Min -x. x <= 1,000,000.
 		{
 			name: "41_Large_Scale_Million",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1},
 				A_ub: []float64{1}, M_ub: 1, B_ub: []float64{1e6},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -710,11 +710,11 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		},
 
 		// 42. Tiny Scale (Nano)
-		// Basic problem scaled down by 10^-9.
+		// Basic DenseProblem scaled down by 10^-9.
 		// Min -x. x <= 1e-9.
 		{
 			name: "42_Tiny_Scale_Nano",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1},
 				A_ub: []float64{1}, M_ub: 1, B_ub: []float64{1e-9},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -728,7 +728,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Optimal is x=1e6, y=0.
 		{
 			name: "43_Mixed_Scales",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1, -1},
 				A_ub: []float64{1, 1e6}, M_ub: 1, B_ub: []float64{1e6},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -741,7 +741,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Solver must not lose precision on 'x' contribution.
 		{
 			name: "44_Large_Objective",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{-1, -1000},
 				Bounds: []Bounds{{0, 1e5}, {0, 1e5}},
 			},
@@ -758,7 +758,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Max x + y.
 		{
 			name: "45_Near_Parallel_Constraints",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{-1, -1},
 				A_ub: []float64{
 					1, 1,
@@ -775,7 +775,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// x=0, y=10. Obj = -10.000001.
 		{
 			name: "46_Near_Parallel_Objective",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1, -1.0000001},
 				A_ub: []float64{1, 1}, M_ub: 1, B_ub: []float64{10},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -787,7 +787,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// 10 <= x <= 10.0000001
 		{
 			name: "47_Narrow_Region",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{1},
 				Bounds: []Bounds{{10, 10.0000001}},
 			},
@@ -809,7 +809,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Obj = 100 + 800 + 9600 = 10500.
 		{
 			name: "48_Klee_Minty_N3",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{-100, -10, -1},
 				A_ub: []float64{
 					1, 0, 0,
@@ -826,7 +826,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Optimal x=0, y=1e-12. Obj = -1e-12.
 		{
 			name: "49_Perturbed_Zero",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, -1},
 				A_eq: []float64{1, 1}, M_eq: 1, B_eq: []float64{1e-12},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -843,7 +843,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Obj = -sum(1..10) = -55.
 		{
 			name: "50_Sparse_Diagonal",
-			p: func() Problem {
+			p: func() DenseProblem {
 				n := 10
 				c := make([]float64, n)
 				a := make([]float64, n*n)
@@ -855,7 +855,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 					b[i] = float64(i + 1)
 					bounds[i] = Bounds{0, math.Inf(1)}
 				}
-				return Problem{C: c, A_ub: a, M_ub: n, B_ub: b, Bounds: bounds}
+				return DenseProblem{C: c, A_ub: a, M_ub: n, B_ub: b, Bounds: bounds}
 			}(),
 			wantStatus: "Optimal", wantObj: -55.0, tol: 1e-6,
 		},
@@ -866,7 +866,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Actually any combination summing to 10. Obj = -10.
 		{
 			name: "51_Dense_Sum",
-			p: func() Problem {
+			p: func() DenseProblem {
 				n := 10
 				c := make([]float64, n)
 				a := make([]float64, n) // 1 row
@@ -876,7 +876,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 					a[i] = 1
 					bounds[i] = Bounds{0, 2}
 				}
-				return Problem{C: c, A_ub: a, M_ub: 1, B_ub: []float64{10}, Bounds: bounds}
+				return DenseProblem{C: c, A_ub: a, M_ub: 1, B_ub: []float64{10}, Bounds: bounds}
 			}(),
 			wantStatus: "Optimal", wantObj: -10.0, tol: 1e-6,
 		},
@@ -889,7 +889,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Optimal x_all = 1. Obj = -1.
 		{
 			name: "52_Triangular_Dependency",
-			p: func() Problem {
+			p: func() DenseProblem {
 				n := 20
 				// Constraints:
 				// Row 0: x0 <= 1
@@ -916,7 +916,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 					bounds[i] = Bounds{0, math.Inf(1)}
 				}
 
-				return Problem{C: c, A_ub: a, M_ub: m, B_ub: b, Bounds: bounds}
+				return DenseProblem{C: c, A_ub: a, M_ub: m, B_ub: b, Bounds: bounds}
 			}(),
 			wantStatus: "Optimal", wantObj: -1.0, tol: 1e-6,
 		},
@@ -932,7 +932,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Min -x -y.
 		{
 			name: "53_Redundant_Degeneracy",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{-1, -1},
 				A_ub: []float64{
 					1, 1,
@@ -945,14 +945,14 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		},
 
 		// 54. Weak Cycling Candidate
-		// A problem structure that often causes cycling in standard simplex (without Bland's rule).
+		// A DenseProblem structure that often causes cycling in standard simplex (without Bland's rule).
 		// Since we use Steepest Edge and Harris Test, it should solve efficiently.
 		// Min -0.75x - 20y + 0.5z - 6w
 		// Constraints omitted for brevity, using a simpler degenerate bound case.
 		// x <= 0, x <= 0. (Forced degeneracy).
 		{
 			name: "54_Forced_Degeneracy_Zero",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1},
 				A_ub: []float64{1, 1}, M_ub: 2, B_ub: []float64{0, 0},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -969,7 +969,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Min x - y. Obj = 1e-12 - 1e12 = -1e12.
 		{
 			name: "55_High_Aspect_Ratio",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{1, -1},
 				Bounds: []Bounds{{0, 1e-12}, {0, 1e12}},
 			},
@@ -980,7 +980,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// x >= 0, x >= 0, x >= 0. Min x.
 		{
 			name: "56_Triple_Redundant_Bounds",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1},
 				A_ub: []float64{-1, -1, -1}, M_ub: 3, B_ub: []float64{0, 0, 0},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -993,7 +993,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Equivalent to x+y <= 2.
 		{
 			name: "57_Small_Coefficient_Matrix",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1, -1},
 				A_ub: []float64{0.001, 0.001}, M_ub: 1, B_ub: []float64{0.002},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -1006,7 +1006,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Go solver uses math.Inf(1) for infinity. If we give a huge finite number:
 		{
 			name: "58_Max_Float_Bound",
-			p: Problem{
+			p: DenseProblem{
 				C:      []float64{-1},
 				Bounds: []Bounds{{0, math.MaxFloat64 / 1.1}}, // Avoid overflow during calc
 			},
@@ -1020,7 +1020,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 		// Technically feasible region is [0, 1-1e-8].
 		{
 			name: "59_Harris_Tolerance_Gap",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1},
 				A_ub: []float64{1, 1}, M_ub: 2, B_ub: []float64{1.00000001, 0.99999999},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -1030,12 +1030,12 @@ func TestCategory3_NumericalStability(t *testing.T) {
 
 		// 60. Refactorization Trigger
 		// We can't explicitly force refactorization from outside without many iterations,
-		// but we can define a problem that requires many pivots.
-		// A Sawtooth problem: x <= 10, y <= 10. Constraints creating many vertices.
+		// but we can define a DenseProblem that requires many pivots.
+		// A Sawtooth DenseProblem: x <= 10, y <= 10. Constraints creating many vertices.
 		// Simplified here to a Standard Box that allows easy solving, just ensuring no crash.
 		{
 			name: "60_Refactor_Safety",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1, -1},
 				A_ub: []float64{1, 0, 0, 1}, M_ub: 2, B_ub: []float64{10, 10},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -1046,7 +1046,7 @@ func TestCategory3_NumericalStability(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sol, err := Solve(tt.p)
+			sol, err := SolveDense(tt.p)
 			if err != nil {
 				t.Logf("Solver message: %v", err)
 			}
@@ -1084,13 +1084,13 @@ func TestCategory3_NumericalStability(t *testing.T) {
 // 1. Massive Redundancy (Many constraints defining the same region)
 // 2. Degeneracy & Cycling (Beale's example, Zero RHS)
 // 3. Phase I Complexities (Rank deficient matrices, Artificial variable cleanup)
-// 4. "Long Path" problems (Klee-Minty N=5..10)
-// 5. Block Diagonal Systems (Independent sub-problems)
+// 4. "Long Path" DenseProblems (Klee-Minty N=5..10)
+// 5. Block Diagonal Systems (Independent sub-DenseProblems)
 
 func TestCategory4_StructuralStress(t *testing.T) {
 	tests := []struct {
 		name       string
-		p          Problem
+		p          DenseProblem
 		wantStatus string
 		wantObj    float64
 		tol        float64
@@ -1105,7 +1105,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Solver should detect the tightest constraint efficiently.
 		{
 			name: "61_Nested_Redundancy",
-			p: func() Problem {
+			p: func() DenseProblem {
 				m := 20
 				a := make([]float64, m)
 				b := make([]float64, m)
@@ -1113,7 +1113,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 					a[i] = 1.0
 					b[i] = float64(i + 1)
 				}
-				return Problem{
+				return DenseProblem{
 					C:    []float64{-1},
 					A_ub: a, M_ub: m, B_ub: b,
 					Bounds: []Bounds{{0, math.Inf(1)}},
@@ -1126,7 +1126,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// x + y <= 10, repeated 10 times.
 		{
 			name: "62_Duplicate_Rows",
-			p: func() Problem {
+			p: func() DenseProblem {
 				m := 10
 				a := make([]float64, m*2)
 				b := make([]float64, m)
@@ -1135,7 +1135,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 					a[i*2+1] = 1
 					b[i] = 10
 				}
-				return Problem{
+				return DenseProblem{
 					C:    []float64{-1, -1},
 					A_ub: a, M_ub: m, B_ub: b,
 					Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -1150,7 +1150,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// 100x + 100y <= 1000
 		{
 			name: "63_Scaled_Redundancy",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{-1, -1},
 				A_ub: []float64{
 					1, 1,
@@ -1168,7 +1168,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Solver must handle rank-deficient equality matrix in Phase I.
 		{
 			name: "64_Redundant_Equality",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{1, 1},
 				A_eq: []float64{
 					1, 1,
@@ -1184,7 +1184,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Min -x.
 		{
 			name: "65_Mixed_Redundancy",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1},
 				A_ub: []float64{1, 1, 1}, M_ub: 3, B_ub: []float64{5, 6, 100},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -1202,7 +1202,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Forces solver to pivot through degenerate basis.
 		{
 			name: "66_Degenerate_Origin",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{-1, -1, -1},
 				A_ub: []float64{
 					1, 0, 0,
@@ -1234,7 +1234,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Optimal Obj = 1.0 (x1=1, others 0).
 		{
 			name: "67_Beales_Cycle_Risk",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{-10, 57, 9, 24}, // Min -Obj
 				A_ub: []float64{
 					0.5, -5.5, -2.5, 9,
@@ -1251,7 +1251,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Only solution is (0,0).
 		{
 			name: "68_Zero_RHS",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{-1, -1},
 				A_ub: []float64{
 					1, 1,
@@ -1267,7 +1267,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// x <= 1e-9, x <= 2e-9.
 		{
 			name: "69_Perturbed_Degeneracy",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1},
 				A_ub: []float64{1, 1}, M_ub: 2, B_ub: []float64{1e-9, 2e-9},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -1276,12 +1276,12 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		},
 
 		// 70. High Density Basis Swap
-		// A problem where the basis must change completely from slack to structural.
+		// A DenseProblem where the basis must change completely from slack to structural.
 		// x1 <= 1, x2 <= 1, x3 <= 1. Min -x1-x2-x3.
 		// Start basis: s1, s2, s3. End basis: x1, x2, x3.
 		{
 			name: "70_Full_Basis_Swap",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{-1, -1, -1},
 				A_ub: []float64{
 					1, 0, 0,
@@ -1303,7 +1303,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Detected in Phase I.
 		{
 			name: "71_Infeasible_PhaseI",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_eq: []float64{1, 1, 1, 1}, M_eq: 2, B_eq: []float64{2, 3},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -1321,7 +1321,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 			// Given Tolerance=1e-9, difference 1e-11 should be treated as equality redundancy?
 			// Actually, distinct values imply contradiction if strict.
 			// Let's loosen the gap to ensure Infeasible for test stability.
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_eq: []float64{1, 1, 1, 1}, M_eq: 2, B_eq: []float64{1.1, 1.0},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -1335,7 +1335,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Feasible, but requires cleaning artificials from basis if they are degenerate.
 		{
 			name: "73_Artificial_Cleanup",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{-1, -1},
 				A_eq: []float64{1, 1}, M_eq: 1, B_eq: []float64{2},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -1344,11 +1344,11 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		},
 
 		// 74. Empty Constraints in Phase I
-		// Problem with M_eq > 0 but coefficients are 0.
+		// DenseProblem with M_eq > 0 but coefficients are 0.
 		// 0*x = 5. Infeasible.
 		{
 			name: "74_Zero_Coeff_Equality",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1},
 				A_eq: []float64{0}, M_eq: 1, B_eq: []float64{5},
 				Bounds: []Bounds{{0, math.Inf(1)}},
@@ -1361,7 +1361,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Trivial, but checks if Phase I exits correctly when start point is feasible.
 		{
 			name: "75_PhaseI_Trivial",
-			p: Problem{
+			p: DenseProblem{
 				C:    []float64{1, 1},
 				A_ub: []float64{-1, -1}, M_ub: 1, B_ub: []float64{0},
 				Bounds: []Bounds{{0, math.Inf(1)}, {0, math.Inf(1)}},
@@ -1378,7 +1378,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Even with Devex, it stresses the iteration logic.
 		{
 			name: "76_Klee_Minty_N5",
-			p: func() Problem {
+			p: func() DenseProblem {
 				n := 5
 				c := []float64{-10000, -1000, -100, -10, -1}
 				m := 5
@@ -1409,7 +1409,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 
 				// Expected Obj: Sum of terms roughly 10^(N-1) scale?
 				// Just check Optimal status for structural pass.
-				return Problem{
+				return DenseProblem{
 					C: c, A_ub: a, M_ub: m, B_ub: b,
 					Bounds: make([]Bounds, n),
 				}
@@ -1422,7 +1422,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Diamond shape.
 		{
 			name: "77_Diamond_Constraints",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{-1}, // Min -x -> Max x. Optimal x=2.
 				A_ub: []float64{
 					1, 1,
@@ -1442,7 +1442,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Matrix A is [1 0; 0 1].
 		{
 			name: "78_Block_Diagonal",
-			p: Problem{
+			p: DenseProblem{
 				C: []float64{-1, -1},
 				A_ub: []float64{
 					1, 0,
@@ -1457,7 +1457,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// 5x5 Matrix, all non-zeros.
 		{
 			name: "79_Dense_Soup",
-			p: func() Problem {
+			p: func() DenseProblem {
 				n := 5
 				c := []float64{-1, -1, -1, -1, -1}
 				a := make([]float64, n*n)
@@ -1475,7 +1475,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 					bounds[i] = Bounds{0, math.Inf(1)}
 				}
 
-				return Problem{
+				return DenseProblem{
 					C: c, A_ub: a, M_ub: n, B_ub: b,
 					Bounds: bounds,
 				}
@@ -1488,7 +1488,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 		// Max x20.
 		{
 			name: "80_Serial_Dependency",
-			p: func() Problem {
+			p: func() DenseProblem {
 				n := 20
 				m := n
 				a := make([]float64, m*n)
@@ -1513,7 +1513,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 					bounds[i] = Bounds{0, math.Inf(1)}
 				}
 
-				return Problem{C: c, A_ub: a, M_ub: m, B_ub: b, Bounds: bounds}
+				return DenseProblem{C: c, A_ub: a, M_ub: m, B_ub: b, Bounds: bounds}
 			}(),
 			wantStatus: "Optimal", wantObj: -1.0, tol: 1e-9, checkObj: true,
 		},
@@ -1521,7 +1521,7 @@ func TestCategory4_StructuralStress(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sol, err := Solve(tt.p)
+			sol, err := SolveDense(tt.p)
 			if err != nil {
 				t.Logf("Solver message: %v", err)
 			}
@@ -1550,19 +1550,19 @@ func TestCategory4_StructuralStress(t *testing.T) {
 // ============================================================================
 // Category 5: Large Scale Random (20 Cases)
 // ============================================================================
-// This category performs stress testing using procedurally generated problems.
+// This category performs stress testing using procedurally generated DenseProblems.
 // It covers:
-// 1. Medium-sized Dense problems (Cases 81-85)
-// 2. Medium-sized Sparse problems (Cases 86-90)
+// 1. Medium-sized Dense DenseProblems (Cases 81-85)
+// 2. Medium-sized Sparse DenseProblems (Cases 86-90)
 // 3. "Tall" matrices (Constraints >> Variables) (Cases 91-95)
 // 4. "Fat" matrices (Variables >> Constraints) (Cases 96-100)
 //
 // All tests use a fixed seed for reproducibility.
 
 func TestCategory5_LargeScaleRandom(t *testing.T) {
-	// Helper to generate a random problem guaranteed to be feasible.
+	// Helper to generate a random DenseProblem guaranteed to be feasible.
 	// We generate a random solution xSol > 0, then calculate b = A * xSol + slack.
-	generateProblem := func(seed int64, rows, cols int, sparsity float64, problemType string) (Problem, []float64) {
+	generateDenseProblem := func(seed int64, rows, cols int, sparsity float64, DenseProblemType string) (DenseProblem, []float64) {
 		rng := rand.New(rand.NewSource(seed))
 
 		// 1. Generate expected feasible solution (strictly positive to be safe)
@@ -1572,7 +1572,7 @@ func TestCategory5_LargeScaleRandom(t *testing.T) {
 		}
 
 		// 2. Generate Matrix A
-		// We use a flat array representation as required by the Problem struct
+		// We use a flat array representation as required by the DenseProblem struct
 		aSize := rows * cols
 		aUb := make([]float64, aSize)
 
@@ -1612,13 +1612,13 @@ func TestCategory5_LargeScaleRandom(t *testing.T) {
 			bounds[i] = Bounds{0, math.Inf(1)}
 		}
 
-		return Problem{
+		return DenseProblem{
 			C: c, A_ub: aUb, M_ub: rows, B_ub: bUb, Bounds: bounds,
 		}, xSol
 	}
 
 	// Helper to check primal feasibility of the result
-	checkFeasibility := func(t *testing.T, p Problem, x []float64, name string) {
+	checkFeasibility := func(t *testing.T, p DenseProblem, x []float64, name string) {
 		// Check Ax <= b
 		for r := 0; r < p.M_ub; r++ {
 			sum := 0.0
@@ -1664,9 +1664,9 @@ func TestCategory5_LargeScaleRandom(t *testing.T) {
 			t.Run(testName, func(t *testing.T) {
 				// Use deterministic seed based on case number
 				seed := int64(caseNum * 12345)
-				p, _ := generateProblem(seed, cfg.rows, cfg.cols, cfg.sparsity, cfg.desc)
+				p, _ := generateDenseProblem(seed, cfg.rows, cfg.cols, cfg.sparsity, cfg.desc)
 
-				sol, err := Solve(p)
+				sol, err := SolveDense(p)
 
 				// 1. Check for Crashes/Errors
 				if err != nil {
@@ -1680,7 +1680,7 @@ func TestCategory5_LargeScaleRandom(t *testing.T) {
 				// Since we constructed it to be feasible (slack added), it should be Optimal or Unbounded.
 				// (It's unlikely to be Infeasible unless numerical error is extreme).
 				if sol.Status() == "Infeasible" {
-					t.Errorf("Constructed feasible problem returned Infeasible")
+					t.Errorf("Constructed feasible DenseProblem returned Infeasible")
 				}
 
 				// 3. Verify Constraints (if Optimal)

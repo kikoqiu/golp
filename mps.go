@@ -10,21 +10,21 @@ import (
 	"strings"
 )
 
-// LoadMPSFromPath reads an MPS file from disk and returns a Problem.
-func LoadMPSFromPath(path string) (Problem, error) {
+// LoadMPSFromPath reads an MPS file from disk and returns a SparseProblem.
+func LoadMPSFromPath(path string) (SparseProblem, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return Problem{}, err
+		return SparseProblem{}, err
 	}
 	defer f.Close()
 	return LoadMPS(f)
 }
 
-// LoadMPS parses an MPS formatted input and constructs a Problem.
+// LoadMPS parses an MPS formatted input and constructs a SparseProblem.
 // Note: This reader handles standard MPS sections: NAME, ROWS, COLUMNS, RHS, BOUNDS.
 // RANGES are not currently supported in this implementation.
 // 'G' (>=) rows are converted to '<=' by negating coefficients and RHS.
-func LoadMPS(r io.Reader) (Problem, error) {
+func LoadMPS(r io.Reader) (SparseProblem, error) {
 	scanner := bufio.NewScanner(r)
 
 	// Temporary data structures
@@ -93,7 +93,7 @@ func LoadMPS(r io.Reader) (Problem, error) {
 		switch currentSection {
 		case "ROWS":
 			if len(fields) < 2 {
-				return Problem{}, fmt.Errorf("invalid ROWS line: %s", line)
+				return SparseProblem{}, fmt.Errorf("invalid ROWS line: %s", line)
 			}
 			typ := fields[0]
 			name := fields[1]
@@ -130,7 +130,7 @@ func LoadMPS(r io.Reader) (Problem, error) {
 				valStr := fields[i+1]
 				val, err := strconv.ParseFloat(valStr, 64)
 				if err != nil {
-					return Problem{}, fmt.Errorf("invalid float in COLUMNS: %s", valStr)
+					return SparseProblem{}, fmt.Errorf("invalid float in COLUMNS: %s", valStr)
 				}
 				elements = append(elements, element{rowName, colName, val})
 			}
@@ -149,7 +149,7 @@ func LoadMPS(r io.Reader) (Problem, error) {
 				valStr := fields[i+1]
 				val, err := strconv.ParseFloat(valStr, 64)
 				if err != nil {
-					return Problem{}, fmt.Errorf("invalid float in RHS: %s", valStr)
+					return SparseProblem{}, fmt.Errorf("invalid float in RHS: %s", valStr)
 				}
 				rhsMap[rowName] = val
 			}
@@ -173,18 +173,16 @@ func LoadMPS(r io.Reader) (Problem, error) {
 
 		case "RANGES":
 			// Not implemented for this simplified solver
-			// Doing so requires splitting rows or adding explicit slack variables logic
-			// beyond the current definition of the Problem struct.
 			continue
 		}
 	}
 
 	if err := scanner.Err(); err != nil {
-		return Problem{}, err
+		return SparseProblem{}, err
 	}
 
 	// ==========================================================
-	// Convert to Problem Struct
+	// Convert to SparseProblem Struct
 	// ==========================================================
 
 	n := len(colNames)
@@ -193,14 +191,8 @@ func LoadMPS(r io.Reader) (Problem, error) {
 	mEq := 0
 	mUb := 0
 
-	// Re-map rowMap to include final dense indices
-	// We need to iterate in a deterministic order if we want stability,
-	// but for correctness, just separating them is enough.
-	// We reconstruct the map with indices.
+	// Re-map rowMap to include final indices
 	finalRowMap := make(map[string]rowDef)
-
-	// To keep order consistent (useful for debugging), we iterate based on some order?
-	// Maps are random. Let's just iterate the map.
 	for name, def := range rowMap {
 		if def.typ == "E" {
 			finalRowMap[name] = rowDef{index: mEq, typ: "E"}
@@ -211,11 +203,11 @@ func LoadMPS(r io.Reader) (Problem, error) {
 		}
 	}
 
-	// 2. Initialize dense arrays
+	// 2. Initialize structures
 	c := make([]float64, n)
-	aEq := make([]float64, mEq*n)
+	var aEq []Entry
 	bEq := make([]float64, mEq)
-	aUb := make([]float64, mUb*n)
+	var aUb []Entry
 	bUb := make([]float64, mUb)
 
 	// 3. Fill Matrix and Objective
@@ -235,16 +227,13 @@ func LoadMPS(r io.Reader) (Problem, error) {
 
 		if rDef.typ == "E" {
 			// A_eq * x == b_eq
-			idx := rDef.index*n + colIdx
-			aEq[idx] = el.val
+			aEq = append(aEq, Entry{Row: rDef.index, Col: colIdx, Val: el.val})
 		} else if rDef.typ == "L" {
 			// A_ub * x <= b_ub
-			idx := rDef.index*n + colIdx
-			aUb[idx] = el.val
+			aUb = append(aUb, Entry{Row: rDef.index, Col: colIdx, Val: el.val})
 		} else if rDef.typ == "G" {
 			// MPS: ax >= b  -->  golp: -ax <= -b
-			idx := rDef.index*n + colIdx
-			aUb[idx] = -el.val
+			aUb = append(aUb, Entry{Row: rDef.index, Col: colIdx, Val: -el.val})
 		}
 	}
 
@@ -298,7 +287,7 @@ func LoadMPS(r io.Reader) (Problem, error) {
 		}
 	}
 
-	return Problem{
+	return SparseProblem{
 		C:      c,
 		A_ub:   aUb,
 		M_ub:   mUb,

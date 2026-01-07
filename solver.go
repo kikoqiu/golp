@@ -66,7 +66,15 @@ type Bounds struct {
 	Lower, Upper float64
 }
 
-// Problem defines a Linear Programming problem in the general form.
+// Entry represents a single non-zero element in a sparse matrix (Triplet/COO format).
+// It denotes that Matrix[Row][Col] = Val.
+type Entry struct {
+	Row, Col int
+	Val      float64
+}
+
+// DenseProblem defines a Linear Programming problem using dense arrays.
+// Suitable for small-scale problems or when dense data is already available.
 //
 // Minimize:
 //
@@ -79,7 +87,7 @@ type Bounds struct {
 //	Lower <= x <= Upper (Variable Bounds)
 //
 // Matrices A_ub and A_eq are flattened in row-major order.
-type Problem struct {
+type DenseProblem struct {
 	C      []float64 // Coefficients of the objective function (size n)
 	A_ub   []float64 // Inequality constraint matrix (flattened row-major)
 	M_ub   int       // Number of inequality constraints (rows in A_ub)
@@ -90,9 +98,22 @@ type Problem struct {
 	Bounds []Bounds  // Variable bounds (size n). If nil, defaults to [0, +Inf)
 }
 
-// NewProblem constructs a Problem instance with sanity checks and default bounds.
+// SparseProblem defines a Linear Programming problem using sparse matrices.
+// Suitable for large-scale problems.
+type SparseProblem struct {
+	C      []float64 // Coefficients of the objective function (size n)
+	A_ub   []Entry   // Inequality constraint matrix elements (Triplet format)
+	M_ub   int       // Number of inequality constraints
+	B_ub   []float64 // RHS for inequality constraints
+	A_eq   []Entry   // Equality constraint matrix elements (Triplet format)
+	M_eq   int       // Number of equality constraints
+	B_eq   []float64 // RHS for equality constraints
+	Bounds []Bounds  // Variable bounds (size n). If nil, defaults to [0, +Inf)
+}
+
+// NewDenseProblem constructs a DenseProblem instance with sanity checks and default bounds.
 // If bounds are not provided for a variable, they default to [0, +Inf).
-func NewProblem(c []float64, aUb []float64, bUb []float64, aEq []float64, bEq []float64, bounds []Bounds) Problem {
+func NewDenseProblem(c []float64, aUb []float64, bUb []float64, aEq []float64, bEq []float64, bounds []Bounds) DenseProblem {
 	n := len(c)
 	finalBounds := make([]Bounds, n)
 
@@ -116,7 +137,7 @@ func NewProblem(c []float64, aUb []float64, bUb []float64, aEq []float64, bEq []
 		mEq = len(aEq) / n
 	}
 
-	return Problem{
+	return DenseProblem{
 		C:      c,
 		A_ub:   aUb,
 		M_ub:   mUb,
@@ -125,6 +146,78 @@ func NewProblem(c []float64, aUb []float64, bUb []float64, aEq []float64, bEq []
 		M_eq:   mEq,
 		B_eq:   bEq,
 		Bounds: finalBounds,
+	}
+}
+
+// NewSparseProblem constructs a SparseProblem instance.
+// Unlike NewDenseProblem, row counts (mUb, mEq) must be provided explicitly.
+func NewSparseProblem(c []float64, aUb []Entry, mUb int, bUb []float64, aEq []Entry, mEq int, bEq []float64, bounds []Bounds) SparseProblem {
+	n := len(c)
+	finalBounds := make([]Bounds, n)
+
+	for i := 0; i < len(bounds) && i < n; i++ {
+		finalBounds[i] = bounds[i]
+	}
+	for i := len(bounds); i < n; i++ {
+		finalBounds[i] = Bounds{Lower: 0, Upper: math.Inf(1)}
+	}
+
+	return SparseProblem{
+		C:      c,
+		A_ub:   aUb,
+		M_ub:   mUb,
+		B_ub:   bUb,
+		A_eq:   aEq,
+		M_eq:   mEq,
+		B_eq:   bEq,
+		Bounds: finalBounds,
+	}
+}
+
+// ToSparse converts a DenseProblem to a SparseProblem efficiently.
+func (p DenseProblem) ToSparse() SparseProblem {
+	n := len(p.C)
+
+	// Estimate capacity using a heuristic (e.g., 20% density)
+	estUb := len(p.A_ub) / 5
+	if estUb < p.M_ub {
+		estUb = p.M_ub
+	}
+	aUbSparse := make([]Entry, 0, estUb)
+
+	for r := 0; r < p.M_ub; r++ {
+		for c := 0; c < n; c++ {
+			val := p.A_ub[r*n+c]
+			if math.Abs(val) > 1e-15 {
+				aUbSparse = append(aUbSparse, Entry{Row: r, Col: c, Val: val})
+			}
+		}
+	}
+
+	estEq := len(p.A_eq) / 5
+	if estEq < p.M_eq {
+		estEq = p.M_eq
+	}
+	aEqSparse := make([]Entry, 0, estEq)
+
+	for r := 0; r < p.M_eq; r++ {
+		for c := 0; c < n; c++ {
+			val := p.A_eq[r*n+c]
+			if math.Abs(val) > 1e-15 {
+				aEqSparse = append(aEqSparse, Entry{Row: r, Col: c, Val: val})
+			}
+		}
+	}
+
+	return SparseProblem{
+		C:      p.C,
+		A_ub:   aUbSparse,
+		M_ub:   p.M_ub,
+		B_ub:   p.B_ub,
+		A_eq:   aEqSparse,
+		M_eq:   p.M_eq,
+		B_eq:   p.B_eq,
+		Bounds: p.Bounds,
 	}
 }
 
@@ -157,11 +250,18 @@ func (s SolverStatus) String() string {
 // MAIN SOLVER API
 // ============================================================================
 
-// Solve is the main entry point. It converts the problem to standard form,
-// solves it using the Revised Simplex Method, and reconstructs the solution.
-func Solve(p Problem) (*Solution, error) {
+// Solve is the convenience entry point for dense problems.
+// It converts the dense representation to sparse and delegates execution.
+func SolveDense(p DenseProblem) (*Solution, error) {
+	return SolveSparse(p.ToSparse())
+}
+
+// SolveSparse is the main entry point for the solver.
+// It accepts a SparseProblem, converts it to standard form, and solves it.
+func SolveSparse(p SparseProblem) (*Solution, error) {
 	// 1. Preprocessing: Convert to Standard Form (Minimize c'x s.t. Ax=b, x>=0)
-	// This handles inequality constraints (slacks) and bounded variables (shifts/splits).
+	// This efficiently handles sparse inputs, inequality constraints (slacks),
+	// and bounded variables (shifts/splits).
 	std, mapping, offset, err := toStandardFormSparse(p)
 	if err != nil {
 		return nil, fmt.Errorf("standardization failed: %w", err)
@@ -379,9 +479,9 @@ type varMap struct {
 	idx2   int     // Index of secondary variable (x'') if isFree
 }
 
-// toStandardFormSparse converts the general Problem to Standard Form.
-// It efficiently builds the sparse matrix using a triplet buffer.
-func toStandardFormSparse(p Problem) (*standardForm, []varMap, float64, error) {
+// toStandardFormSparse converts the SparseProblem to Standard Form.
+// It iterates directly over sparse entries, updating RHS and building triplets.
+func toStandardFormSparse(p SparseProblem) (*standardForm, []varMap, float64, error) {
 	nOrig := len(p.C)
 	nUpper := 0 // Count upper bound constraints
 	for _, b := range p.Bounds {
@@ -414,15 +514,17 @@ func toStandardFormSparse(p Problem) (*standardForm, []varMap, float64, error) {
 	bStd := make([]float64, totalRows)
 	offset := 0.0
 
+	// Initialize RHS
+	// We make copies because RHS will be adjusted by variable shifts.
+	copy(bStd[:p.M_ub], p.B_ub)
+	copy(bStd[p.M_ub+nUpper:], p.B_eq)
+
 	// Helper for sparse matrix construction
 	type triplet struct {
 		r, c int
 		v    float64
 	}
-	estNNZ := (p.M_ub + p.M_eq) * 4
-	if estNNZ < 1024 {
-		estNNZ = 1024
-	}
+	estNNZ := len(p.A_ub) + len(p.A_eq) + nUpper*2 + nSlacks
 	triplets := make([]triplet, 0, estNNZ)
 
 	addEntry := func(r, c int, v float64) {
@@ -442,25 +544,27 @@ func toStandardFormSparse(p Problem) (*standardForm, []varMap, float64, error) {
 		}
 	}
 
-	currRow := 0
 	// 2. Process Inequality Constraints (A_ub * x <= b_ub)
-	for r := 0; r < p.M_ub; r++ {
-		rhs := p.B_ub[r]
-		for c := 0; c < nOrig; c++ {
-			val, m := p.A_ub[r*nOrig+c], mapping[c]
-			if m.isFree {
-				addEntry(currRow, m.idx1, val)
-				addEntry(currRow, m.idx2, -val)
-			} else {
-				addEntry(currRow, m.idx1, val)
-				rhs -= val * m.lower
-			}
+	// Iterate through sparse A_ub
+	for _, e := range p.A_ub {
+		if e.Row >= p.M_ub || e.Col >= nOrig {
+			continue
 		}
-		addEntry(currRow, colCount+r, 1.0) // Add Slack Variable
-		bStd[currRow] = rhs
-		currRow++
+		m := mapping[e.Col]
+		if m.isFree {
+			addEntry(e.Row, m.idx1, e.Val)
+			addEntry(e.Row, m.idx2, -e.Val)
+		} else {
+			addEntry(e.Row, m.idx1, e.Val)
+			bStd[e.Row] -= e.Val * m.lower
+		}
+	}
+	// Add Slack Variables for inequalities
+	for r := 0; r < p.M_ub; r++ {
+		addEntry(r, colCount+r, 1.0)
 	}
 
+	currRow := p.M_ub
 	// 3. Process Upper Bound Constraints (x <= Upper)
 	slackIdx := colCount + p.M_ub
 	for i := 0; i < nOrig; i++ {
@@ -482,20 +586,21 @@ func toStandardFormSparse(p Problem) (*standardForm, []varMap, float64, error) {
 	}
 
 	// 4. Process Equality Constraints (A_eq * x == b_eq)
-	for r := 0; r < p.M_eq; r++ {
-		rhs := p.B_eq[r]
-		for c := 0; c < nOrig; c++ {
-			val, m := p.A_eq[r*nOrig+c], mapping[c]
-			if m.isFree {
-				addEntry(currRow, m.idx1, val)
-				addEntry(currRow, m.idx2, -val)
-			} else {
-				addEntry(currRow, m.idx1, val)
-				rhs -= val * m.lower
-			}
+	// Iterate through sparse A_eq
+	eqStartRow := p.M_ub + nUpper
+	for _, e := range p.A_eq {
+		if e.Row >= p.M_eq || e.Col >= nOrig {
+			continue
 		}
-		bStd[currRow] = rhs
-		currRow++
+		absRow := eqStartRow + e.Row
+		m := mapping[e.Col]
+		if m.isFree {
+			addEntry(absRow, m.idx1, e.Val)
+			addEntry(absRow, m.idx2, -e.Val)
+		} else {
+			addEntry(absRow, m.idx1, e.Val)
+			bStd[absRow] -= e.Val * m.lower
+		}
 	}
 
 	// 5. Finalize CSC Matrix

@@ -57,7 +57,7 @@ func main() {
 
 	// 3. Solve the Problem
 	fmt.Fprintf(os.Stderr, "Solving (%d vars, %d constraints)...\n", len(problem.C), problem.M_eq+problem.M_ub)
-	solution, err := golp.Solve(problem)
+	solution, err := golp.SolveSparse(problem)
 	if err != nil {
 		fatalf("Error solving problem: %v", err)
 	}
