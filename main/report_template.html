@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Benchmark Report - {{.Title}}</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; margin: 20px; background: #f9f9f9; color: #333; }
+        .header { background: #fff; padding: 20px; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.05); margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center; }
+        h1 { margin: 0; font-size: 20px; color: #2c3e50; }
+        .controls { display: flex; align-items: center; gap: 15px; font-size: 14px; }
+        .file-upload { position: relative; overflow: hidden; display: inline-block; }
+        .btn { border: 1px solid #007bff; color: #007bff; background: white; padding: 6px 12px; border-radius: 4px; cursor: pointer; font-weight: 500; transition: all 0.2s; }
+        .btn:hover { background: #007bff; color: white; }
+        input[type=file] { position: absolute; left: 0; top: 0; opacity: 0; cursor: pointer; width: 100%; height: 100%; }
+        
+        .table-wrap { overflow-x: auto; background: #fff; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.05); }
+        table { width: 100%; border-collapse: collapse; font-size: 13px; white-space: nowrap; }
+        th, td { padding: 10px 15px; text-align: left; border-bottom: 1px solid #eee; }
+        th { background: #f8f9fa; font-weight: 600; color: #555; position: sticky; top: 0; z-index: 10; border-bottom: 2px solid #ddd; }
+        tr:hover { background-color: #f1f1f1; }
+        
+        /* Status Badges */
+        .badge { padding: 3px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; }
+        .st-optimal { color: #155724; background: #d4edda; }
+        .st-timeout { color: #721c24; background: #f8d7da; }
+        .st-error { color: #fff; background: #dc3545; }
+        
+        /* Comparison Colors (Backgrounds for cells) */
+        .diff-better { background-color: #d1e7dd !important; } /* Greenish: This run is better/faster than base */
+        .diff-worse { background-color: #f8d7da !important; }  /* Reddish: This run is worse/slower than base */
+        
+        .legend { font-size: 12px; color: #666; display: flex; gap: 10px; align-items: center; }
+        .dot { width: 10px; height: 10px; display: inline-block; border-radius: 2px; }
+    </style>
+</head>
+<body>
+
+<div class="header">
+    <h1>Report: {{.Title}}</h1>
+    <div class="controls">
+        <div class="legend">
+            <span>vs Base:</span>
+            <span><span class="dot" style="background:#d1e7dd"></span> Better/Faster</span>
+            <span><span class="dot" style="background:#f8d7da"></span> Worse/Slower</span>
+        </div>
+        <div class="file-upload btn">
+            Load Comparison JS
+            <input type="file" id="fileInput" multiple accept=".js">
+        </div>
+    </div>
+</div>
+
+<div class="table-wrap">
+    <table id="benchmarkTable">
+        <thead id="tableHeader"></thead>
+        <tbody id="tableBody"></tbody>
+    </table>
+</div>
+
+<script>
+    // State
+    const datasets = []; // 0 is Base (Current Run), 1+ are Loaded comparisons
+    const allFilenames = new Set();
+
+    // 1. API exposed to JS files
+    window.loadBenchmarkData = function(name, data) {
+        // Clean name logic
+        name = name.replace(".js", "").replace("mps_data-", "");
+        
+        datasets.push({ name: name, data: data });
+        data.forEach(row => allFilenames.add(row.filename));
+        renderTable();
+    };
+
+    // 2. File Input Handler
+    document.getElementById('fileInput').addEventListener('change', function(e) {
+        Array.from(e.target.files).forEach(file => {
+            const reader = new FileReader();
+            reader.onload = function(evt) {
+                try {
+                    // Create a script block to execute the loaded JS
+                    const script = document.createElement('script');
+                    script.textContent = evt.target.result;
+                    document.body.appendChild(script);
+                    // Remove script after exec to keep DOM clean
+                    document.body.removeChild(script);
+                } catch (err) {
+                    console.error("Error loading file:", err);
+                    alert("Invalid JS file format");
+                }
+            };
+            reader.readAsText(file);
+        });
+    });
+
+    // 3. Rendering Logic
+    function renderTable() {
+        const thead = document.getElementById('tableHeader');
+        const tbody = document.getElementById('tableBody');
+        const sortedFiles = Array.from(allFilenames).sort();
+
+        // --- Build Header ---
+        let trHead = `<tr><th style="min-width:150px">Filename</th>`;
+        datasets.forEach((ds, idx) => {
+            const label = idx === 0 ? `Current (${ds.name})` : ds.name;
+            const bg = idx === 0 ? '#eef' : '';
+            trHead += `
+                <th style="background:${bg}; border-left:2px solid #ddd; text-align:center" colspan="3">
+                    ${label}
+                </th>`;
+        });
+        trHead += `</tr><tr><th></th>`; // Subheader row
+        datasets.forEach((ds, idx) => {
+             const bg = idx === 0 ? '#eef' : '';
+             trHead += `
+                <th style="background:${bg}; border-left:2px solid #ddd; font-size:11px">Status</th>
+                <th style="background:${bg}; font-size:11px">Obj</th>
+                <th style="background:${bg}; font-size:11px">Time</th>
+             `;
+        });
+        trHead += `</tr>`;
+        thead.innerHTML = trHead;
+
+        // --- Build Body ---
+        let tbodyHtml = '';
+        sortedFiles.forEach(fname => {
+            // Base Data (Current Run)
+            const base = datasets[0].data.find(d => d.filename === fname);
+            
+            let rowHtml = `<td><b>${fname}</b></td>`;
+
+            datasets.forEach((ds, idx) => {
+                const item = ds.data.find(d => d.filename === fname);
+                const isBase = (idx === 0);
+                const borderStyle = "border-left: 2px solid #ddd;";
+                const bgStyle = isBase ? "background-color: #fdfdff;" : "";
+
+                if (!item) {
+                    rowHtml += `<td colspan="3" style="${borderStyle} ${bgStyle} color:#ccc; text-align:center">-</td>`;
+                    return;
+                }
+
+                // 1. Status Logic
+                let stClass = '';
+                if (item.status === 'Optimal') stClass = 'st-optimal';
+                else if (item.status === 'Timeout') stClass = 'st-timeout';
+                else stClass = 'st-error';
+                
+                let stCellClass = bgStyle;
+                // Compare with Base
+                if (!isBase && base) {
+                    if (item.status === 'Optimal' && base.status !== 'Optimal') stCellClass = 'diff-better';
+                    else if (item.status !== 'Optimal' && base.status === 'Optimal') stCellClass = 'diff-worse';
+                }
+                
+                const stHtml = `<span class="badge ${stClass}">${item.status}</span>`;
+
+                // 2. Objective Logic
+                let objText = (item.status === 'Optimal') ? item.objective_value.toExponential(4) : '-';
+                let objCellClass = bgStyle;
+                // If both optimal but values differ significantly
+                if (!isBase && base && item.status === 'Optimal' && base.status === 'Optimal') {
+                    const diff = Math.abs(item.objective_value - base.objective_value);
+                    if (diff > 1e-4) {
+                        // Just highlight difference, harder to say which is "better" without knowing direction (min/max)
+                        // Using yellow-ish warning tone or just bold
+                        objText = `<span style="color:#d39e00; font-weight:bold" title="Diff: ${diff}">${objText}</span>`;
+                    }
+                }
+
+                // 3. Time Logic
+                let timeText = item.execution_seconds.toFixed(3) + 's';
+                let timeCellClass = bgStyle;
+                if (!isBase && base) {
+                    const tDiff = item.execution_seconds - base.execution_seconds;
+                    // Tolerance 0.05s
+                    if (tDiff < -0.05) timeCellClass = 'diff-better'; // Loaded is Faster
+                    else if (tDiff > 0.05) timeCellClass = 'diff-worse'; // Loaded is Slower
+                }
+
+                rowHtml += `
+                    <td style="${borderStyle}" class="${stCellClass}">${stHtml}</td>
+                    <td class="${objCellClass}" style="font-family:monospace">${objText}</td>
+                    <td class="${timeCellClass}">${timeText}</td>
+                `;
+            });
+
+            tbodyHtml += `<tr>${rowHtml}</tr>`;
+        });
+        tbody.innerHTML = tbodyHtml;
+    }
+</script>
+
+<!-- The Go program will inject the current run's data script here -->
+<script src="{{.JSFileName}}"></script>
+
+</body>
+</html>

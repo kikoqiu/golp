@@ -126,10 +126,10 @@ While this solver is robust for small to medium-sized problems, it has architect
 
 ## Roadmap
 
-*   [ ] Implement **Sparse LU Decomposition** to handle large-scale constraints.
-*   [ ] Add `.mps` file reader.
+*   [x] (Partial) Implement **Sparse LU Decomposition** to handle large-scale constraints. 
+*   [x] Add `.mps` file reader.
 *   [ ] Implement Dual Simplex method (better for adding cuts/constraints dynamically).
-*   [ ] Add basic Presolve routines.
+*   [x] Add basic Presolve routines.
 
 ## License
 
