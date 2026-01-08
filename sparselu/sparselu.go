@@ -53,6 +53,8 @@ const (
 	defaultPivotTol = 0.1
 	// growthFactor estimates the fill-in. Memory is pre-allocated as NNZ(A) * growthFactor.
 	growthFactor = 5
+	// MinimumPivotLimit defines the smallest acceptable pivot value.
+	MinimumPivotLimit = 1e-13 //1e-13
 )
 
 // etaUpdate represents a single elementary matrix update (Eta vector).
@@ -266,7 +268,7 @@ func (s *SparseLU) Factorize(A *CSCMatrix) error {
 func (s *SparseLU) Update(colIdx int, d []float64) error {
 	pivot := d[colIdx]
 
-	if math.Abs(pivot) < 1e-13 {
+	if math.Abs(pivot) < MinimumPivotLimit {
 		return fmt.Errorf("sparselu update: singular pivot in update")
 	}
 
@@ -276,7 +278,7 @@ func (s *SparseLU) Update(colIdx int, d []float64) error {
 		if i == colIdx {
 			continue
 		}
-		if math.Abs(v) > 1e-13 {
+		if math.Abs(v) > MinimumPivotLimit {
 			s.workUpdateIdx = append(s.workUpdateIdx, i)
 			s.workUpdateVal = append(s.workUpdateVal, v)
 		}
@@ -304,7 +306,7 @@ func (s *SparseLU) findPivot(k, top, n int) (int, float64, error) {
 		}
 	}
 
-	if maxVal < 1e-13 {
+	if maxVal < MinimumPivotLimit {
 		return -1, 0, &SingularityError{ColIndex: k}
 	}
 
@@ -317,7 +319,7 @@ func (s *SparseLU) findPivot(k, top, n int) (int, float64, error) {
 		row := s.workXi[i]
 		if row >= k {
 			val := math.Abs(s.workX[row])
-			if val >= threshold {
+			if val >= threshold && val > MinimumPivotLimit {
 				originalRow := s.P[row]
 				degree := s.rowCounts[originalRow]
 
@@ -524,6 +526,13 @@ func (s *SparseLU) Solve(x, b []float64) error {
 		}
 	}
 
+	// --- Check for numerical stability ---
+	for _, v := range x {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("numerical explosion")
+		}
+	}
+
 	return nil
 }
 
@@ -584,6 +593,13 @@ func (s *SparseLU) SolveTransposed(x, b []float64) error {
 		s.workX[k] = x[s.Pinv[k]]
 	}
 	copy(x, s.workX[:n])
+
+	// --- Check for numerical stability ---
+	for _, v := range x {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("numerical explosion")
+		}
+	}
 
 	return nil
 }
