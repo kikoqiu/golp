@@ -47,7 +47,7 @@ const (
 
 	// PartialPricingBlock defines the chunk size for column scanning.
 	// This improves CPU cache locality by processing columns in blocks.
-	PartialPricingBlock = 512
+	PartialPricingBlock = 1024
 
 	// DynamicRefactorThreshold defines the growth factor of non-zeros in L/U
 	// that triggers an early refactorization.
@@ -310,14 +310,10 @@ func simplePresolve(p SparseProblem) (SparseProblem, error) {
 	newP.Bounds = make([]Bounds, len(p.Bounds))
 	copy(newP.Bounds, p.Bounds)
 
-	// Copy B arrays to allow modification (neutralizing removed rows)
-	newP.B_ub = make([]float64, len(p.B_ub))
-	copy(newP.B_ub, p.B_ub)
-	newP.B_eq = make([]float64, len(p.B_eq))
-	copy(newP.B_eq, p.B_eq)
+	// Note: B arrays will be replaced by compacted versions in processConstraints
 
-	// Helper to analyze constraints
-	processConstraints := func(entries []Entry, m int, isEq bool, rhs []float64) ([]Entry, int, error) {
+	// Helper to analyze and compact constraints
+	processConstraints := func(entries []Entry, m int, isEq bool, rhs []float64) ([]Entry, int, []float64, error) {
 		counts := make([]int, m)
 		lastCol := make([]int, m)
 		lastVal := make([]float64, m)
@@ -344,11 +340,10 @@ func simplePresolve(p SparseProblem) (SparseProblem, error) {
 				if math.Abs(val) < 1e-15 {
 					// 0 * x = target. Infeasible if target != 0
 					if math.Abs(target) > Tolerance {
-						return nil, 0, errors.New("presolve: zero row infeasibility")
+						return nil, 0, nil, errors.New("presolve: zero row infeasibility")
 					}
 					// 0 = 0, remove redundant row
 					rowsToRemove[r] = true
-					rhs[r] = 0 // Neutralize RHS
 					continue
 				}
 
@@ -358,7 +353,7 @@ func simplePresolve(p SparseProblem) (SparseProblem, error) {
 					// Equality: a*x = b -> x = b/a
 					// Tighten both bounds to fixed value. Check for conflict.
 					if limit < b.Lower-Tolerance || limit > b.Upper+Tolerance {
-						return nil, 0, errors.New("presolve: fixed variable out of bounds")
+						return nil, 0, nil, errors.New("presolve: fixed variable out of bounds")
 					}
 					newP.Bounds[col].Lower = math.Max(b.Lower, limit)
 					newP.Bounds[col].Upper = math.Min(b.Upper, limit)
@@ -373,36 +368,60 @@ func simplePresolve(p SparseProblem) (SparseProblem, error) {
 					}
 					// Check feasibility
 					if newP.Bounds[col].Lower > newP.Bounds[col].Upper+Tolerance {
-						return nil, 0, errors.New("presolve: bounds infeasibility")
+						return nil, 0, nil, errors.New("presolve: bounds infeasibility")
 					}
 				}
 				// Singleton constraints are now fully encoded in bounds, remove the row.
 				rowsToRemove[r] = true
-				// Important: Zero out RHS so that the remaining empty row in Standard Form
-				// becomes 0=0 (feasible) or s=0 (feasible slack), preventing phantom infeasibility.
-				rhs[r] = 0
 			}
 		}
 
-		// 3. Filter rows if any were removed
+		// 3. Compact rows if any were removed
 		if len(rowsToRemove) > 0 {
+			newM := 0
+			rowMap := make([]int, m)
+			newRhs := make([]float64, 0, m-len(rowsToRemove))
+
+			// Build mapping and compact RHS
+			for r := 0; r < m; r++ {
+				if rowsToRemove[r] {
+					rowMap[r] = -1
+				} else {
+					rowMap[r] = newM
+					newRhs = append(newRhs, rhs[r])
+					newM++
+				}
+			}
+
 			filteredEntries := make([]Entry, 0, len(entries)-len(rowsToRemove))
 			for _, e := range entries {
 				if !rowsToRemove[e.Row] {
+					// Critical Update: Map old row index to new compact index
+					e.Row = rowMap[e.Row]
 					filteredEntries = append(filteredEntries, e)
 				}
 			}
-			return filteredEntries, m, nil
+			return filteredEntries, newM, newRhs, nil
 		}
-		return entries, m, nil
+
+		// No changes needed
+		return entries, m, rhs, nil
 	}
 
 	var err error
-	newP.A_ub, newP.M_ub, err = processConstraints(p.A_ub, p.M_ub, false, newP.B_ub)
+	// Process Inequality Constraints
+	// We pass a copy of B_ub because processConstraints might logically modify it (though now it returns a new slice)
+	bUbCopy := make([]float64, len(p.B_ub))
+	copy(bUbCopy, p.B_ub)
+	newP.A_ub, newP.M_ub, newP.B_ub, err = processConstraints(p.A_ub, p.M_ub, false, bUbCopy)
 	if err != nil {
 		return p, err
 	}
-	newP.A_eq, newP.M_eq, err = processConstraints(p.A_eq, p.M_eq, true, newP.B_eq)
+
+	// Process Equality Constraints
+	bEqCopy := make([]float64, len(p.B_eq))
+	copy(bEqCopy, p.B_eq)
+	newP.A_eq, newP.M_eq, newP.B_eq, err = processConstraints(p.A_eq, p.M_eq, true, bEqCopy)
 	if err != nil {
 		return p, err
 	}
@@ -1117,8 +1136,7 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 	for i := 0; i < s.n; i++ {
 		perm[i] = i
 	}
-	permIdx := 0
-	rand_.Shuffle(s.n, func(i, j int) { perm[i], perm[j] = perm[j], perm[i] })
+
 	// -------------------------------------
 
 	for iter := 0; iter < maxIter; iter++ {
@@ -1178,10 +1196,12 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 		candidateChecks := 0 // Actual RC calculations performed (non-basic only)
 		foundCandidateInBlock := false
 
+		rand_.Shuffle(s.n, func(i, j int) { perm[i], perm[j] = perm[j], perm[i] })
+		totalChecks := s.n - s.m // Total non-basic columns
 		// Scan through the randomized permutation
 		for scannedCount < s.n {
 			// Retrieve the actual column index from the permutation
-			currIdx := perm[permIdx]
+			currIdx := perm[scannedCount]
 
 			if !s.isBasic[currIdx] {
 				candidateChecks++ // Only count non-basic columns towards the block limit
@@ -1202,17 +1222,10 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 			}
 
 			// Advance permutation cursor
-			permIdx++
 			scannedCount++ // Always increment to ensure loop termination
 
-			// If we reached the end of the permutation, reshuffle and reset cursor
-			if permIdx >= s.n {
-				rand_.Shuffle(s.n, func(i, j int) { perm[i], perm[j] = perm[j], perm[i] })
-				permIdx = 0
-			}
-
 			// Break early if we checked enough non-basic columns AND found a candidate.
-			if PartialPricingBlock > 0 && candidateChecks >= PartialPricingBlock && foundCandidateInBlock {
+			if PartialPricingBlock > 0 && candidateChecks >= PartialPricingBlock && candidateChecks >= totalChecks/2 && foundCandidateInBlock {
 				break
 			}
 		}
