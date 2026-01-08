@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand"
 	"sort"
 
 	"gonum.org/v1/gonum/mat"
@@ -46,7 +47,7 @@ const (
 
 	// PartialPricingBlock defines the chunk size for column scanning.
 	// This improves CPU cache locality by processing columns in blocks.
-	PartialPricingBlock = 256
+	PartialPricingBlock = 512
 
 	// DynamicRefactorThreshold defines the growth factor of non-zeros in L/U
 	// that triggers an early refactorization.
@@ -172,31 +173,82 @@ func SolveSparse(p SparseProblem) (*Solution, error) {
 		return &Solution{X: xOrig, ObjValue: offset, StatusCode: StatusOptimal}, nil
 	}
 
+	// Backup original RHS to ensure final result accuracy
+	bOrig := make([]float64, len(std.b))
+	copy(bOrig, std.b)
+
+	// Apply random perturbation to RHS to prevent cycling/degeneracy.
+	var rand_ = rand.New(rand.NewSource(int64(std.A.m)))
+	for i := range std.b {
+		std.b[i] += Tolerance * 0.1 * (0.5 + rand_.Float64())
+	}
+
 	solver := newSimplex(std.c, std.A, std.b)
 	var basis []int
 
-	// 3. Phase I: Find an initial feasible basis.
-	// If the origin (slack variables) is not feasible (negative RHS), we solve an auxiliary problem.
+	// 3. Phase I Setup
 	needsPhaseOne := p.M_eq > 0
-	for _, val := range std.b {
-		if val < -Tolerance {
-			needsPhaseOne = true
-			break
+
+	// Check standard check for b < 0
+	if !needsPhaseOne {
+		for _, val := range std.b {
+			if val < -Tolerance {
+				needsPhaseOne = true
+				break
+			}
 		}
 	}
 
 	if needsPhaseOne {
+		// Classic Phase I
 		var phaseOneStatus SolverStatus
 		basis, phaseOneStatus = solver.phaseOne()
 		if phaseOneStatus != StatusOptimal {
-			// If Phase I cannot drive artificial variables to zero, the problem is infeasible.
 			return &Solution{StatusCode: phaseOneStatus}, nil
 		}
 	} else {
-		// Use heuristic "Crash" algorithm to find a near-triangular basis from structural vars.
-		// Since b >= 0 (checked above), we must ensure we only pivot on positive values
-		// to maintain primal feasibility (x = b/a >= 0).
+		// Heuristic Crash Basis
 		basis = solver.generateCrashBasis()
+
+		// Validate that the Crash Basis is actually feasible.
+		// Crash Basis heuristic assumes structural independence but does not guarantee
+		// that B^-1 * b >= 0 when dense rows are involved.
+		// If verification fails, we MUST fall back to Phase I.
+
+		isFeasible := true
+
+		// Temporarily apply basis to check x values
+		// We manually perform the first step of optimization logic here
+		solver.basis = make([]int, len(basis))
+		copy(solver.basis, basis)
+
+		// We need to refactor to be able to solve
+		if err := solver.refactorize(); err != nil {
+			isFeasible = false
+		} else {
+			rhsVec := mat.NewVecDense(solver.m, std.b)
+			if err := solver.solvePrimal(rhsVec, solver.vecX); err != nil {
+				isFeasible = false
+			} else {
+				// Check for negativity in the computed solution
+				xVals := solver.vecX.RawVector().Data
+				for _, v := range xVals {
+					if v < -Tolerance {
+						isFeasible = false
+						break
+					}
+				}
+			}
+		}
+
+		if !isFeasible {
+			// Crash Basis failed. Fallback to Phase I which guarantees finding a feasible start.
+			var phaseOneStatus SolverStatus
+			basis, phaseOneStatus = solver.phaseOne()
+			if phaseOneStatus != StatusOptimal {
+				return &Solution{StatusCode: phaseOneStatus}, nil
+			}
+		}
 	}
 
 	// 4. Phase II: Core Optimization using Revised Simplex.
@@ -207,6 +259,31 @@ func SolveSparse(p SparseProblem) (*Solution, error) {
 	}
 	if status != StatusOptimal {
 		return &Solution{StatusCode: status}, nil
+	}
+
+	// Cleanup: Remove perturbation effects from the final solution.
+	// We restore the original B, re-solve for x, and re-calculate objective value.
+	if status == StatusOptimal {
+		copy(solver.b, bOrig) // Restore original RHS
+		rhsVec := mat.NewVecDense(solver.m, bOrig)
+
+		// Re-solve system Bx = b_orig using the optimal basis
+		if errClean := solver.solvePrimal(rhsVec, solver.vecX); errClean == nil {
+			xBasis := solver.vecX.RawVector().Data
+
+			// Update xStd and val with clean values
+			for i := range xStd {
+				xStd[i] = 0
+			}
+			val = 0.0
+			for i, colIdx := range solver.basis {
+				if colIdx < solver.n {
+					v := math.Max(0, xBasis[i])
+					xStd[colIdx] = v
+					val += v * std.c[colIdx]
+				}
+			}
+		}
 	}
 
 	// 5. Postsolve: Unscale and map variables back to original space.
@@ -759,14 +836,23 @@ func (s *revisedSimplex) refactorize() error {
 	// Add initial 0 to ColPtr
 	s.basisMat.ColPtr = append(s.basisMat.ColPtr, 0)
 
-	for _, colIdx := range s.basis {
+	for i, colIdx := range s.basis {
+		// --- Robustness Check: Track max value in column ---
+		maxVal := 0.0
+
 		if colIdx < s.n {
 			// Copy column from the main constraint matrix A
 			start := s.A.colPtr[colIdx]
 			end := s.A.colPtr[colIdx+1]
 
-			s.basisMat.Values = append(s.basisMat.Values, s.A.values[start:end]...)
-			s.basisMat.RowIdx = append(s.basisMat.RowIdx, s.A.rowIdx[start:end]...)
+			for k := start; k < end; k++ {
+				val := s.A.values[k]
+				s.basisMat.Values = append(s.basisMat.Values, val)
+				s.basisMat.RowIdx = append(s.basisMat.RowIdx, s.A.rowIdx[k])
+				if math.Abs(val) > maxVal {
+					maxVal = math.Abs(val)
+				}
+			}
 		} else {
 			// Artificial variable (Slack/Logical)
 			// Represents unit vector e_k where k = colIdx - n.
@@ -774,9 +860,17 @@ func (s *revisedSimplex) refactorize() error {
 			if row >= 0 && row < s.m {
 				s.basisMat.Values = append(s.basisMat.Values, 1.0)
 				s.basisMat.RowIdx = append(s.basisMat.RowIdx, row)
+				maxVal = 1.0
 			}
 		}
-		// Mark end of this column
+
+		// --- Pre-emptive Singularity Detection ---
+		// If a column is empty or effectively zero, report it immediately as singular.
+		// This allows the repair mechanism to swap it out without calling the expensive LU solver.
+		if maxVal < 1e-15 {
+			return &sparselu.SingularityError{ColIndex: i}
+		}
+
 		s.basisMat.ColPtr = append(s.basisMat.ColPtr, len(s.basisMat.Values))
 	}
 
@@ -979,27 +1073,53 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 	s.basis = make([]int, len(initialBasis))
 	copy(s.basis, initialBasis)
 
-	// Initialize basic lookup
-	for i := range s.isBasic {
-		s.isBasic[i] = false
-	}
-	for _, bIdx := range s.basis {
-		if bIdx < s.n {
-			s.isBasic[bIdx] = true
+	// Helper to update isBasic lookup table
+	updateIsBasic := func() {
+		for i := range s.isBasic {
+			s.isBasic[i] = false
+		}
+		for _, bIdx := range s.basis {
+			if bIdx < s.n {
+				s.isBasic[bIdx] = true
+			}
 		}
 	}
+	updateIsBasic()
 
-	// Initial Refactor with Repair Logic
+	// --- Initial Refactor with Fallback Logic ---
+	// Try to factorize the heuristic Crash Basis.
 	if err := s.attemptRefactorWithRepair(); err != nil {
-		return nil, 0, StatusInfeasible, fmt.Errorf("initial basis singular: %v", err)
+		// Optimization: If the Crash Basis is irreparably singular (e.g., structural rank deficiency),
+		// discard it and fallback to a Full Slack Basis (Identity Matrix).
+		// Since standard form ensures b >= 0, a slack basis (x = b) is feasible.
+
+		// fmt.Printf("Warning: Crash basis failed (%v). Falling back to Slack Basis.\n", err)
+
+		s.basis = s.generateSlackBasis()
+		updateIsBasic()
+
+		// Retry with the safe basis
+		if errFallback := s.attemptRefactorWithRepair(); errFallback != nil {
+			return nil, 0, StatusInfeasible, fmt.Errorf("fallback basis singular: %v", errFallback)
+		}
 	}
 	s.computeInitialWeights()
 
 	rhsVec := mat.NewVecDense(s.m, s.b)
-	s.pricingScanHead = 0
 
 	// Maximum iterations safety break
 	maxIter := s.m*1000 + 100000
+
+	var rand_ = rand.New(rand.NewSource(int64(s.m)))
+
+	// --- Initialize Random Permutation ---
+	perm := make([]int, s.n)
+	for i := 0; i < s.n; i++ {
+		perm[i] = i
+	}
+	permIdx := 0
+	rand_.Shuffle(s.n, func(i, j int) { perm[i], perm[j] = perm[j], perm[i] })
+	// -------------------------------------
 
 	for iter := 0; iter < maxIter; iter++ {
 		// --- Dynamic Refactoring Logic ---
@@ -1049,21 +1169,23 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 		}
 
 		// Step 3: Pricing (Select Entering Variable)
-		// Uses Partial Pricing + Devex Steepest Edge Approximation
+		// Uses Partial Pricing with Randomized Permutation + Devex Steepest Edge
 		piData := s.vecPi.RawVector().Data
 		enteringCol := -1
 		bestScore := -1.0
 
-		scannedCount := 0
+		scannedCount := 0    // Total columns visited (basic + non-basic)
+		candidateChecks := 0 // Actual RC calculations performed (non-basic only)
 		foundCandidateInBlock := false
-		currIdx := s.pricingScanHead
 
+		// Scan through the randomized permutation
 		for scannedCount < s.n {
-			if currIdx >= s.n {
-				currIdx = 0
-			}
+			// Retrieve the actual column index from the permutation
+			currIdx := perm[permIdx]
 
 			if !s.isBasic[currIdx] {
+				candidateChecks++ // Only count non-basic columns towards the block limit
+
 				// Reduced Cost: rc_j = c_j - pi^T * A_j
 				rc := s.c[currIdx] - s.A.DotCol(currIdx, piData)
 
@@ -1079,15 +1201,21 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 				}
 			}
 
-			currIdx++
-			scannedCount++
+			// Advance permutation cursor
+			permIdx++
+			scannedCount++ // Always increment to ensure loop termination
 
-			// Break early if we found a candidate in this block (Partial Pricing)
-			if scannedCount%PartialPricingBlock == 0 && foundCandidateInBlock {
+			// If we reached the end of the permutation, reshuffle and reset cursor
+			if permIdx >= s.n {
+				rand_.Shuffle(s.n, func(i, j int) { perm[i], perm[j] = perm[j], perm[i] })
+				permIdx = 0
+			}
+
+			// Break early if we checked enough non-basic columns AND found a candidate.
+			if PartialPricingBlock > 0 && candidateChecks >= PartialPricingBlock && foundCandidateInBlock {
 				break
 			}
 		}
-		s.pricingScanHead = currIdx
 
 		if enteringCol == -1 {
 			// No negative reduced costs found -> Optimal Solution
@@ -1317,4 +1445,16 @@ func (s *revisedSimplex) phaseOne() ([]int, SolverStatus) {
 	}
 
 	return basis, StatusOptimal
+}
+
+// generateSlackBasis creates a fail-safe basis consisting entirely of logical variables.
+// This corresponds to the Identity matrix, which is guaranteed to be non-singular.
+func (s *revisedSimplex) generateSlackBasis() []int {
+	basis := make([]int, s.m)
+	// Logical variables start at s.n (columns 0 to n-1 are structural)
+	// We assume variables s.n ... s.n + s.m - 1 are the slacks/artificials for rows 0 ... m-1
+	for i := 0; i < s.m; i++ {
+		basis[i] = s.n + i
+	}
+	return basis
 }
