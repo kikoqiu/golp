@@ -7,6 +7,7 @@ A pure Go implementation of the **Revised Simplex Method**, optimized for perfor
 *   **Revised Simplex Method**: More efficient than the standard tableau method for sparse problems.
 *   **Sparse Matrix Storage**: Uses **CSC (Compressed Sparse Column)** format to minimize memory usage and maximize cache locality.
 *   **Product Form of the Inverse (PFI)**: Updates the basis inverse using **Eta vectors**, achieving $O(NNZ)$ updates instead of $O(m^2)$ or $O(m^3)$.
+*   **Native Sparse LU Decomposition**: Implements **Left-Looking Markowitz Threshold Pivoting** to handle basis factorizations efficiently without relying on dense matrix libraries.
 *   **Numerical Robustness**:
     *   **Geometric Mean Scaling**: Pre-conditions the matrix to reduce condition numbers.
     *   **Harris Two-Pass Ratio Test**: Handles degeneracy and prevents cycling.
@@ -58,10 +59,10 @@ func main() {
 
 	// 3. Create Problem Instance
 	// Bounds can be nil (defaults to 0 <= x < +Inf)
-	p := golp.NewProblem(c, aUb, bUb, nil, nil, nil)
+	p := golp.NewDenseProblem(c, aUb, bUb, nil, nil, nil)
 
 	// 4. Solve
-	solution, err := golp.Solve(p)
+	solution, err := golp.SolveDense(p)
 	if err != nil {
 		panic(err)
 	}
@@ -83,7 +84,7 @@ bounds := []golp.Bounds{
     {Lower: 0, Upper: math.Inf(1)},// x1 (Standard)
     {Lower: math.Inf(-1), Upper: math.Inf(1)}, // x2 (Free variable)
 }
-p := golp.NewProblem(c, aUb, bUb, aEq, bEq, bounds)
+p := golp.NewDenseProblem(c, aUb, bUb, aEq, bEq, bounds)
 ```
 
 ## 🛠 Implementation Details
@@ -99,34 +100,30 @@ Instead of maintaining the full tableau $A_{ij}$, we only maintain the basis inv
 ### 3. Product Form of the Inverse (PFI)
 Recomputing $(B_{new})^{-1}$ from scratch costs $O(m^3)$. Instead, we represent the inverse as a chain of elementary matrices (Eta vectors):
 $B_k^{-1} = E_k \times E_{k-1} \times \dots \times E_1 \times B_0^{-1}$
-This allows updates in roughly $O(NNZ)$ time. When the chain gets too long (defined by `RefactorInterval=60`), we collapse it by performing a fresh LU factorization.
+This allows updates in roughly $O(NNZ)$ time. When the chain gets too long (defined by `RefactorInterval=60`), we collapse it by performing a fresh Sparse LU factorization.
 
 ### 4. Pricing Strategy
 We use **Partial Pricing** combined with **Devex**.
-*   **Partial Pricing**: Only scans a block of columns (256) at a time to keep data in CPU L1/L2 cache.
+*   **Partial Pricing**: Only scans a block of columns (e.g., 1024) at a time to keep data in CPU L1/L2 cache.
 *   **Devex**: Maintains approximate weights for columns to estimate the "steepest edge". This is computationally cheaper than full Steepest Edge but converges much faster than the naive Dantzig rule.
 
 ## Limitations & Known Issues
 
-While this solver is robust for small to medium-sized problems, it has architectural limits compared to commercial tools (Gurobi, CPLEX) or mature open-source solvers (SOPLEX, HiGHS).
+While this solver is robust for medium-sized sparse problems, it has architectural limits compared to commercial tools (Gurobi, CPLEX) or mature open-source solvers (SOPLEX, HiGHS).
 
-1.  **Dense LU Factorization**:
-    *   **Issue**: The code uses `gonum/mat` for the base LU factorization. Gonum implements **Dense** LU decomposition.
-    *   **Impact**: Even if your problem is sparse, the basis matrix $B$ is treated as dense during refactorization. This limits the solver to problems where the number of constraints ($m$) is roughly $< 2000$. Beyond that, memory usage $O(m^2)$ and factorization time $O(m^3)$ become prohibitive.
-    *   **Solution**: A future upgrade would require implementing a **Sparse LU (e.g., Markowitz pivoting)**.
+1.  **Single-Threaded**:
+    *   The solver runs sequentially. Parallelizing the Simplex method is notoriously difficult, though parallel pricing could be added in the future.
 
-2.  **Single-Threaded**:
-    *   The solver runs sequentially. Parallelizing the Simplex method is notoriously difficult, but parallel pricing could be added.
-
-3.  **No MPS/LP File Parser**:
+2.  **No MPS/LP File Parser**:
     *   Currently, you must define problems programmatically. There is no built-in reader for standard `.mps` or `.lp` files.
 
-4.  **No Presolve**:
-    *   Commercial solvers have massive presolve phases (removing redundant rows, fixing variables). This solver does only basic standardization.
+3.  **No Presolve**:
+    *   Commercial solvers have massive presolve phases (removing redundant rows, fixing variables). This solver does only basic standardization and singleton row detection.
 
 ## Roadmap
 
-*   [x] (Partial) Implement **Sparse LU Decomposition** to handle large-scale constraints. 
+*   [x] Implement **Sparse LU Decomposition** (Left-Looking Markowitz).
+*   [x] Add basic Presolve routines.
 *   [x] Add `.mps` file reader.
 *   [ ] Implement Dual Simplex method (better for adding cuts/constraints dynamically).
 *   [x] Add basic Presolve routines.
