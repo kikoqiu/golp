@@ -1089,8 +1089,9 @@ func (s *revisedSimplex) generateCrashBasis() []int {
 
 // optimize executes the simplex iterations (Phase II).
 func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, SolverStatus, error) {
-	s.basis = make([]int, len(initialBasis))
-	copy(s.basis, initialBasis)
+	// Maximum iterations safety break. Initialized based on problem size.
+	// This will double if convergence fails or errors occur.
+	currentMaxIter := s.m*10 + 1000
 
 	// Helper to update isBasic lookup table
 	updateIsBasic := func() {
@@ -1103,237 +1104,253 @@ func (s *revisedSimplex) optimize(initialBasis []int) ([]float64, float64, Solve
 			}
 		}
 	}
-	updateIsBasic()
-
-	// --- Initial Refactor with Fallback Logic ---
-	// Try to factorize the heuristic Crash Basis.
-	if err := s.attemptRefactorWithRepair(); err != nil {
-		// Optimization: If the Crash Basis is irreparably singular (e.g., structural rank deficiency),
-		// discard it and fallback to a Full Slack Basis (Identity Matrix).
-		// Since standard form ensures b >= 0, a slack basis (x = b) is feasible.
-
-		// fmt.Printf("Warning: Crash basis failed (%v). Falling back to Slack Basis.\n", err)
-
-		s.basis = s.generateSlackBasis()
-		updateIsBasic()
-
-		// Retry with the safe basis
-		if errFallback := s.attemptRefactorWithRepair(); errFallback != nil {
-			return nil, 0, StatusInfeasible, fmt.Errorf("fallback basis singular: %v", errFallback)
-		}
-	}
-	s.computeInitialWeights()
 
 	rhsVec := mat.NewVecDense(s.m, s.b)
-
-	// Maximum iterations safety break
-	maxIter := s.m*1000 + 100000
-
-	var rand_ = rand.New(rand.NewSource(int64(s.m)))
-
-	// --- Initialize Random Permutation ---
 	perm := make([]int, s.n)
 	for i := 0; i < s.n; i++ {
 		perm[i] = i
 	}
 
-	// -------------------------------------
+	var lastErr error
 
-	for iter := 0; iter < maxIter; iter++ {
-		// --- Dynamic Refactoring Logic ---
-		shouldRefactor := false
+	// Retry loop for robustness against timeouts (max iterations) or numerical errors.
+	// Attempts up to 10 times, doubling the max iterations each time.
+	for attempt := 0; attempt < 10; attempt++ {
+		// Reset state for this attempt
+		s.basis = make([]int, len(initialBasis))
+		copy(s.basis, initialBasis)
+		updateIsBasic()
 
-		// 1. Fixed interval check
-		if iter > 0 && iter%RefactorInterval == 0 {
-			shouldRefactor = true
+		// --- Initial Refactor with Fallback Logic ---
+		// Try to factorize the heuristic Crash Basis.
+		if err := s.attemptRefactorWithRepair(); err != nil {
+			// Optimization: If the Crash Basis is irreparably singular (e.g., structural rank deficiency),
+			// discard it and fallback to a Full Slack Basis (Identity Matrix).
+			// Since standard form ensures b >= 0, a slack basis (x = b) is feasible.
+			s.basis = s.generateSlackBasis()
+			updateIsBasic()
+
+			// Retry with the safe basis
+			if errFallback := s.attemptRefactorWithRepair(); errFallback != nil {
+				return nil, 0, StatusInfeasible, fmt.Errorf("fallback basis singular: %v", errFallback)
+			}
 		}
-		// 2. Heuristic check: If fill-in is too high
-		if !shouldRefactor && iter > 10 {
-			currentNNZ := s.solver.NNZ()
-			if float64(currentNNZ) > float64(s.baseNNZ)*DynamicRefactorThreshold {
+		s.computeInitialWeights()
+
+		// Initialize pricing random seed based on currentMaxIter to ensure different paths on retries.
+		var rng = rand.New(rand.NewSource(int64(currentMaxIter)))
+
+		// -------------------------------------
+		// Core Simplex Loop
+		// -------------------------------------
+		converged := false
+		for iter := 0; iter < currentMaxIter; iter++ {
+			// --- Dynamic Refactoring Logic ---
+			shouldRefactor := false
+
+			// 1. Fixed interval check
+			if iter > 0 && iter%RefactorInterval == 0 {
 				shouldRefactor = true
 			}
-		}
-
-		if shouldRefactor {
-			if err := s.attemptRefactorWithRepair(); err != nil {
-				return nil, 0, StatusInfeasible, fmt.Errorf("refactor failed at iter %d: %v", iter, err)
-			}
-			s.computeInitialWeights() // Reset Devex weights
-		}
-
-		// Step 1: Solve for Primal Solution (x = B^-1 * b)
-		if err := s.solvePrimal(rhsVec, s.vecX); err != nil {
-			// If numerical instability occurs, try immediate refactor
-			if errRef := s.attemptRefactorWithRepair(); errRef != nil {
-				return nil, 0, StatusInfeasible, errRef
-			}
-			s.computeInitialWeights()
-			if err = s.solvePrimal(rhsVec, s.vecX); err != nil {
-				return nil, 0, StatusInfeasible, fmt.Errorf("singular basis: %v", err)
-			}
-		}
-
-		// Step 2: Solve for Dual Solution (pi = c_B * B^-1)
-		for i, colIdx := range s.basis {
-			cost := 0.0
-			if colIdx < len(s.c) {
-				cost = s.c[colIdx]
-			}
-			s.vecCb.SetVec(i, cost)
-		}
-		if err := s.solveDual(s.vecCb, s.vecPi); err != nil {
-			return nil, 0, StatusInfeasible, fmt.Errorf("singular dual: %v", err)
-		}
-
-		// Step 3: Pricing (Select Entering Variable)
-		// Uses Partial Pricing with Randomized Permutation + Devex Steepest Edge
-		piData := s.vecPi.RawVector().Data
-		enteringCol := -1
-		bestScore := -1.0
-
-		scannedCount := 0    // Total columns visited (basic + non-basic)
-		candidateChecks := 0 // Actual RC calculations performed (non-basic only)
-		foundCandidateInBlock := false
-
-		rand_.Shuffle(s.n, func(i, j int) { perm[i], perm[j] = perm[j], perm[i] })
-		totalChecks := s.n - s.m // Total non-basic columns
-		// Scan through the randomized permutation
-		for scannedCount < s.n {
-			// Retrieve the actual column index from the permutation
-			currIdx := perm[scannedCount]
-
-			if !s.isBasic[currIdx] {
-				candidateChecks++ // Only count non-basic columns towards the block limit
-
-				// Reduced Cost: rc_j = c_j - pi^T * A_j
-				rc := s.c[currIdx] - s.A.DotCol(currIdx, piData)
-
-				if rc < -Tolerance {
-					weight := s.colWeights[currIdx]
-					score := (rc * rc) / weight // Steepest Edge score
-
-					if score > bestScore {
-						bestScore = score
-						enteringCol = currIdx
-						foundCandidateInBlock = true
-					}
+			// 2. Heuristic check: If fill-in is too high
+			if !shouldRefactor && iter > 10 {
+				currentNNZ := s.solver.NNZ()
+				if float64(currentNNZ) > float64(s.baseNNZ)*DynamicRefactorThreshold {
+					shouldRefactor = true
 				}
 			}
 
-			// Advance permutation cursor
-			scannedCount++ // Always increment to ensure loop termination
-
-			// Break early if we checked enough non-basic columns AND found a candidate.
-			if PartialPricingBlock > 0 && candidateChecks >= PartialPricingBlock && candidateChecks >= totalChecks/2 && foundCandidateInBlock {
-				break
+			if shouldRefactor {
+				if err := s.attemptRefactorWithRepair(); err != nil {
+					lastErr = fmt.Errorf("refactor failed at iter %d: %v", iter, err)
+					break // Break inner loop to retry outer loop
+				}
+				s.computeInitialWeights() // Reset Devex weights
 			}
-		}
 
-		if enteringCol == -1 {
-			// No negative reduced costs found -> Optimal Solution
-			fullX := make([]float64, s.n)
-			xBasis := s.vecX.RawVector().Data
+			// Step 1: Solve for Primal Solution (x = B^-1 * b)
+			if err := s.solvePrimal(rhsVec, s.vecX); err != nil {
+				// If numerical instability occurs, try immediate refactor
+				if errRef := s.attemptRefactorWithRepair(); errRef != nil {
+					lastErr = errRef
+					break // Break inner loop to retry
+				}
+				s.computeInitialWeights()
+				if err = s.solvePrimal(rhsVec, s.vecX); err != nil {
+					lastErr = fmt.Errorf("singular basis: %v", err)
+					break // Break inner loop to retry
+				}
+			}
+
+			// Step 2: Solve for Dual Solution (pi = c_B * B^-1)
 			for i, colIdx := range s.basis {
-				if colIdx < s.n {
-					fullX[colIdx] = math.Max(0, xBasis[i])
+				cost := 0.0
+				if colIdx < len(s.c) {
+					cost = s.c[colIdx]
+				}
+				s.vecCb.SetVec(i, cost)
+			}
+			if err := s.solveDual(s.vecCb, s.vecPi); err != nil {
+				lastErr = fmt.Errorf("singular dual: %v", err)
+				break // Break inner loop to retry
+			}
+
+			// Step 3: Pricing (Select Entering Variable)
+			// Uses Partial Pricing with Randomized Permutation + Devex Steepest Edge
+			piData := s.vecPi.RawVector().Data
+			enteringCol := -1
+			bestScore := -1.0
+
+			scannedCount := 0    // Total columns visited (basic + non-basic)
+			candidateChecks := 0 // Actual RC calculations performed (non-basic only)
+			foundCandidateInBlock := false
+
+			rng.Shuffle(s.n, func(i, j int) { perm[i], perm[j] = perm[j], perm[i] })
+			totalChecks := s.n - s.m // Total non-basic columns
+			// Scan through the randomized permutation
+			for scannedCount < s.n {
+				// Retrieve the actual column index from the permutation
+				currIdx := perm[scannedCount]
+
+				if !s.isBasic[currIdx] {
+					candidateChecks++ // Only count non-basic columns towards the block limit
+
+					// Reduced Cost: rc_j = c_j - pi^T * A_j
+					rc := s.c[currIdx] - s.A.DotCol(currIdx, piData)
+
+					if rc < -Tolerance {
+						weight := s.colWeights[currIdx]
+						score := (rc * rc) / weight // Steepest Edge score
+
+						if score > bestScore {
+							bestScore = score
+							enteringCol = currIdx
+							foundCandidateInBlock = true
+						}
+					}
+				}
+
+				// Advance permutation cursor
+				scannedCount++ // Always increment to ensure loop termination
+
+				// Break early if we checked enough non-basic columns AND found a candidate.
+				if PartialPricingBlock > 0 && candidateChecks >= PartialPricingBlock && candidateChecks >= totalChecks/2 && foundCandidateInBlock {
+					break
 				}
 			}
-			return fullX, mat.Dot(s.vecCb, s.vecX), StatusOptimal, nil
-		}
 
-		// Step 4: Compute Direction (d = B^-1 * A_entering)
-		for k := 0; k < s.m; k++ {
-			s.vecAj.SetVec(k, 0)
-		}
-		// Construct entering column vector A_j
-		for ptr := s.A.colPtr[enteringCol]; ptr < s.A.colPtr[enteringCol+1]; ptr++ {
-			s.vecAj.SetVec(s.A.rowIdx[ptr], s.A.values[ptr])
-		}
-		_ = s.solvePrimal(s.vecAj, s.vecD)
-
-		// Step 5: Ratio Test (Select Leaving Variable)
-		// Uses Harris Two-Pass method for numerical robustness
-		dData := s.vecD.RawVector().Data
-		xData := s.vecX.RawVector().Data
-		leavingIdx := -1
-		minTheta := math.Inf(1)
-
-		// Pass 1: Find numerical limit for theta
-		for i := 0; i < s.m; i++ {
-			if dData[i] > Tolerance {
-				theta := (xData[i] + HarrisTolerance) / dData[i]
-				if theta < minTheta {
-					minTheta = theta
+			if enteringCol == -1 {
+				// No negative reduced costs found -> Optimal Solution
+				fullX := make([]float64, s.n)
+				xBasis := s.vecX.RawVector().Data
+				for i, colIdx := range s.basis {
+					if colIdx < s.n {
+						fullX[colIdx] = math.Max(0, xBasis[i])
+					}
 				}
+				return fullX, mat.Dot(s.vecCb, s.vecX), StatusOptimal, nil
 			}
-		}
 
-		if math.IsInf(minTheta, 1) {
-			return nil, 0, StatusUnbounded, nil
-		}
+			// Step 4: Compute Direction (d = B^-1 * A_entering)
+			for k := 0; k < s.m; k++ {
+				s.vecAj.SetVec(k, 0)
+			}
+			// Construct entering column vector A_j
+			for ptr := s.A.colPtr[enteringCol]; ptr < s.A.colPtr[enteringCol+1]; ptr++ {
+				s.vecAj.SetVec(s.A.rowIdx[ptr], s.A.values[ptr])
+			}
+			_ = s.solvePrimal(s.vecAj, s.vecD)
 
-		// Pass 2: Select pivot with largest denominator (d) within tolerance
-		maxPivot := 0.0
-		for i := 0; i < s.m; i++ {
-			if dData[i] > Tolerance {
-				theta := (xData[i] + HarrisTolerance) / dData[i]
-				if theta <= minTheta {
-					if dData[i] > maxPivot {
-						maxPivot = dData[i]
-						leavingIdx = i
+			// Step 5: Ratio Test (Select Leaving Variable)
+			// Uses Harris Two-Pass method for numerical robustness
+			dData := s.vecD.RawVector().Data
+			xData := s.vecX.RawVector().Data
+			leavingIdx := -1
+			minTheta := math.Inf(1)
+
+			// Pass 1: Find numerical limit for theta
+			for i := 0; i < s.m; i++ {
+				if dData[i] > Tolerance {
+					theta := (xData[i] + HarrisTolerance) / dData[i]
+					if theta < minTheta {
+						minTheta = theta
 					}
 				}
 			}
-		}
 
-		if leavingIdx == -1 {
-			return nil, 0, StatusUnbounded, nil
-		}
+			if math.IsInf(minTheta, 1) {
+				return nil, 0, StatusUnbounded, nil
+			}
 
-		// Step 6: Update State (Basis & Weights)
-		oldCol := s.basis[leavingIdx]
-		if oldCol < s.n {
-			s.isBasic[oldCol] = false
-		}
-		s.basis[leavingIdx] = enteringCol
-		s.isBasic[enteringCol] = true
-
-		// Devex: Exact weight update for the leaving variable position.
-		if oldCol < s.n {
-			// Compute B^-T * e_p (where p = leavingIdx)
-			for k := 0; k < s.m; k++ {
-				if k == leavingIdx {
-					s.vecAj.SetVec(k, 1.0)
-				} else {
-					s.vecAj.SetVec(k, 0.0)
+			// Pass 2: Select pivot with largest denominator (d) within tolerance
+			maxPivot := 0.0
+			for i := 0; i < s.m; i++ {
+				if dData[i] > Tolerance {
+					theta := (xData[i] + HarrisTolerance) / dData[i]
+					if theta <= minTheta {
+						if dData[i] > maxPivot {
+							maxPivot = dData[i]
+							leavingIdx = i
+						}
+					}
 				}
 			}
-			if err := s.solveDual(s.vecAj, s.vecPi); err == nil {
-				piTmp := s.vecPi.RawVector().Data
-				sumSq := 0.0
-				for _, val := range piTmp {
-					sumSq += val * val
+
+			if leavingIdx == -1 {
+				return nil, 0, StatusUnbounded, nil
+			}
+
+			// Step 6: Update State (Basis & Weights)
+			oldCol := s.basis[leavingIdx]
+			if oldCol < s.n {
+				s.isBasic[oldCol] = false
+			}
+			s.basis[leavingIdx] = enteringCol
+			s.isBasic[enteringCol] = true
+
+			// Devex: Exact weight update for the leaving variable position.
+			if oldCol < s.n {
+				// Compute B^-T * e_p (where p = leavingIdx)
+				for k := 0; k < s.m; k++ {
+					if k == leavingIdx {
+						s.vecAj.SetVec(k, 1.0)
+					} else {
+						s.vecAj.SetVec(k, 0.0)
+					}
 				}
-				if sumSq > 1e-6 {
-					s.colWeights[oldCol] = sumSq
+				if err := s.solveDual(s.vecAj, s.vecPi); err == nil {
+					piTmp := s.vecPi.RawVector().Data
+					sumSq := 0.0
+					for _, val := range piTmp {
+						sumSq += val * val
+					}
+					if sumSq > 1e-6 {
+						s.colWeights[oldCol] = sumSq
+					}
 				}
+			}
+
+			// Apply Basis Update.
+			// We pass the already computed d = B^-1 * A_entering to the solver.
+			// The solver uses this to append a new Eta vector to the basis inverse.
+			// If numerical error is too high (small pivot), we refactor immediately.
+			if err := s.solver.Update(leavingIdx, dData); err != nil {
+				if err := s.attemptRefactorWithRepair(); err != nil {
+					lastErr = err
+					break // Break inner loop to retry
+				}
+				s.computeInitialWeights()
 			}
 		}
 
-		// Apply Basis Update.
-		// We pass the already computed d = B^-1 * A_entering to the solver.
-		// The solver uses this to append a new Eta vector to the basis inverse.
-		// If numerical error is too high (small pivot), we refactor immediately.
-		if err := s.solver.Update(leavingIdx, dData); err != nil {
-			if err := s.attemptRefactorWithRepair(); err != nil {
-				return nil, 0, StatusInfeasible, err
-			}
-			s.computeInitialWeights()
+		if converged {
+			break
 		}
+		// If loop finished or broke due to error, double max iterations and retry
+		currentMaxIter = currentMaxIter * 3 / 2
 	}
 
-	return nil, 0, StatusDidNotConverge, nil
+	return nil, 0, StatusDidNotConverge, lastErr
 }
 
 // phaseOne constructs and solves an auxiliary problem to find an initial feasible basis.
